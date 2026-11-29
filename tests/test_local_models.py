@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -92,7 +94,8 @@ class LocalModelTest(unittest.TestCase):
         repo.mkdir()
         config = repo / "config.yaml"
         config.write_text("Global: {}\n", encoding="utf-8")
-        with patch("huggingface_hub.snapshot_download", return_value=str(repo)):
+        stub = types.SimpleNamespace(snapshot_download=lambda *a, **k: str(repo))
+        with patch.dict(sys.modules, {"huggingface_hub": stub}):
             selected = local_models.select_ocr(self.cfg, "example/rapidocr-model")
         self.assertEqual(selected["ocr"]["selected"], "custom")
         self.assertEqual(selected["ocr"]["config_path"], str(config.resolve()))
@@ -107,7 +110,8 @@ class LocalModelTest(unittest.TestCase):
             path = repo / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fake")
-        with patch("huggingface_hub.snapshot_download", return_value=str(repo)):
+        stub = types.SimpleNamespace(snapshot_download=lambda *a, **k: str(repo))
+        with patch.dict(sys.modules, {"huggingface_hub": stub}):
             selected = local_models.select_ocr(self.cfg, "example/onnx-ocr")
         generated = Path(selected["ocr"]["config_path"])
         self.assertTrue(generated.is_file())
