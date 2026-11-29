@@ -21,6 +21,7 @@ def fake_extract(_src, t, out, **_kwargs):
 
 class FramesSheetTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(pipeline, "extract_frames_batch", return_value={}))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = load_config(Path(self.tmp.name))

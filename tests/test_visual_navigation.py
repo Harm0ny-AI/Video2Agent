@@ -36,6 +36,7 @@ def _gray_frames(root: Path, count: int, odd: dict[int, tuple[int, int, int]] | 
 
 class LongRangeSheetTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(pipeline, "extract_frames_batch", return_value={}))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = load_config(Path(self.tmp.name))
@@ -158,7 +159,7 @@ class AudioCacheTests(unittest.TestCase):
             media.write_bytes(b"x" * 10)
             calls = []
 
-            def fake(path, max_gaps=4):
+            def fake(path, max_gaps=4, *, home=None):
                 calls.append(path)
                 return {"has_audio": True, "mean_dbfs": -20.0}
 

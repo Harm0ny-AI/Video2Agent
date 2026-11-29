@@ -1,8 +1,14 @@
 import base64
 import tempfile
 import unittest
+from importlib import import_module
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+
+import numpy as np
+import segno
+from PIL import Image
 
 from video2agent import bili_auth
 from video2agent.config import load_config
@@ -28,16 +34,27 @@ class RedirectParseTests(unittest.TestCase):
 
 class QrRenderTests(unittest.TestCase):
     def test_qr_png_decodes_back_to_the_url(self):
-        import cv2
-        import numpy as np
-
         url = "https://account.bilibili.com/h5/account-h5/auth/scan?qrcode_key=deadbeef"
-        data = bili_auth.render_qr(url)
+        size = 319
+        data = bili_auth.render_qr(url, scale_px=size)
         self.assertTrue(data.startswith("data:image/png;base64,"))
         raw = base64.b64decode(data.split(",", 1)[1])
         self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
-        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
-        decoded, _, _ = cv2.QRCodeDetector().detectAndDecode(image)
+        with Image.open(BytesIO(raw)) as png:
+            self.assertEqual(png.size, (size, size))
+            image = np.asarray(png.convert("L"))
+        qr = segno.make_qr(url)
+        scale = size // qr.symbol_size(border=4)[0]
+        matrix = np.asarray(tuple(qr.matrix_iter(scale=scale, border=4)), dtype=np.uint8)
+        offset = (size - matrix.shape[0]) // 2
+        expected = np.full((size, size), 255, dtype=np.uint8)
+        expected[offset:offset + matrix.shape[0], offset:offset + matrix.shape[1]] = (1 - matrix) * 255
+        np.testing.assert_array_equal(image, expected)
+        try:
+            decoder = import_module("cv2").QRCodeDetector()
+        except (ImportError, AttributeError, OSError):
+            return  # The full symbol and quiet zone are checked without a decoder.
+        decoded, _, _ = decoder.detectAndDecode(image)
         self.assertEqual(decoded, url)
 
 

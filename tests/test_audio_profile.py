@@ -1,12 +1,16 @@
 """Audio hints for digest: loudness, speech ratio and no-speech gaps."""
 
+import math
 import shutil
 import tempfile
 import unittest
+import wave
+from array import array
 from pathlib import Path
 from unittest.mock import patch
 
 from video2agent import media
+from video2agent.digest import _cached_audio_profile
 from video2agent.media import audio_profile, speech_profile
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -17,27 +21,37 @@ def _ffmpeg() -> str | None:
 
 
 def _have_vad() -> bool:
-    try:
-        import faster_whisper.vad  # noqa: F401
-    except Exception:
-        return False
-    return True
+    return media.vad_capability() == "silero"
 
 
 def _make_wav(tmp: str) -> Path:
-    from video2agent.util import run
-
     wav = Path(tmp) / "tone_silence.wav"
-    # 1s tone, 2s silence, 1s tone (16000 Hz mono).
-    res = run([
-        _ffmpeg(), "-y", "-v", "error",
-        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-        "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=2",
-        "-f", "lavfi", "-i", "sine=frequency=660:duration=1",
-        "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1", str(wav),
-    ], timeout=60)
-    assert res.ok and wav.exists(), res.stderr[-300:]
+    rate = 16_000
+    pcm = array("h")
+    for frequency in (440, 0, 0, 660):
+        pcm.extend(round(4000 * math.sin(math.tau * frequency * i / rate)) for i in range(rate))
+    with wave.open(str(wav), "wb") as output:
+        output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        output.writeframes(pcm.tobytes())
     return wav
+
+
+class AudioProfileCacheTests(unittest.TestCase):
+    def test_enabling_vad_refreshes_cached_audio_measurement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media_path = Path(tmp) / "source.mp4"
+            media_path.touch()
+            cache = Path(tmp) / "profile"
+            with patch("video2agent.digest.vad_capability", return_value="none") as vad, \
+                 patch("video2agent.digest.audio_profile", side_effect=[
+                     {"source": "silence"}, {"source": "silero"},
+                 ]) as measure:
+                self.assertEqual(_cached_audio_profile(str(media_path), cache)["source"], "silence")
+                self.assertEqual(_cached_audio_profile(str(media_path), cache)["source"], "silence")
+                vad.return_value = "silero"
+                self.assertEqual(_cached_audio_profile(str(media_path), cache)["source"], "silero")
+                self.assertEqual(_cached_audio_profile(str(media_path), cache)["source"], "silero")
+            self.assertEqual(measure.call_count, 2)
 
 
 @unittest.skipUnless(_ffmpeg(), "ffmpeg not on PATH")

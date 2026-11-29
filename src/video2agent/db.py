@@ -12,6 +12,24 @@ from .util import now_iso, pid_alive, stable_id
 
 SCHEMA_VERSION = 6
 
+
+def media_lock_path(home: Path, video_id: str) -> Path:
+    return home / "locks" / f"media_{video_id}.lock"
+
+
+def has_local_media(video: dict[str, Any]) -> bool:
+    source = video.get("source_path")
+    return bool(source and Path(source).is_file() and os.access(source, os.R_OK))
+
+
+def media_state(video: dict[str, Any]) -> str:
+    if (video.get("meta") or {}).get("media_state") == "deferred":
+        return "deferred"
+    if has_local_media(video):
+        return "ready"
+    return "released" if video.get("media_released_at") else "missing"
+
+
 SCHEMA = r"""
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;

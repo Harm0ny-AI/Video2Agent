@@ -1,6 +1,6 @@
 # Third-party licenses and models
 
-DSH-Video2Agent's own code is Apache-2.0. It depends on third-party projects; their
+Video2Agent's own code is Apache-2.0. It depends on third-party projects; their
 licenses remain in force.
 
 | Component | License | Notes |
@@ -28,7 +28,7 @@ licenses remain in force.
   Prefer a system FFmpeg or an LGPL build.
 - Downloaded ASR/OCR model weights are not part of this repository.
 - Bilibili covers, videos, subtitles, and comments remain the property of their
-  owners. DSH-Video2Agent caches them locally for the user's analysis; it does not
+  owners. Video2Agent caches them locally for the user's analysis; it does not
   redistribute them.
 
 This file is informational, not legal advice. Run a license audit before a

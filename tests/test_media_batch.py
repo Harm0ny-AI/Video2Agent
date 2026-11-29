@@ -37,8 +37,9 @@ class BatchFrameTests(unittest.TestCase):
             self.assertEqual(extract_frames_batch(FIXTURE, [1_000], tmp), {})
 
 
+@patch("video2agent.media.require_media_tool", return_value="ffmpeg")
 class BatchSeekTests(unittest.TestCase):
-    def test_partial_shared_output_retries_with_independent_seeks(self):
+    def test_partial_shared_output_retries_with_independent_seeks(self, _resolve):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = [Path(tmp) / f"near_3000_{i:04d}.jpg" for i in (1, 2)]
             inputs = []
@@ -58,7 +59,7 @@ class BatchSeekTests(unittest.TestCase):
         self.assertEqual(inputs, [1, 2])
         self.assertEqual(list(result), [3000, 4250])
 
-    def test_zero_byte_shared_output_cleans_up_and_retries(self):
+    def test_zero_byte_shared_output_cleans_up_and_retries(self, _resolve):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = [Path(tmp) / f"zero_3000_{i:04d}.jpg" for i in (1, 2)]
             inputs = []
@@ -80,7 +81,7 @@ class BatchSeekTests(unittest.TestCase):
         self.assertEqual(inputs, [1, 2])
         self.assertEqual(list(result), [3000, 4500])
 
-    def test_spread_out_times_use_independent_seeks_directly(self):
+    def test_spread_out_times_use_independent_seeks_directly(self, _resolve):
         with tempfile.TemporaryDirectory() as tmp:
             outputs = [Path(tmp) / f"wide_1000_{i:04d}.jpg" for i in (1, 2)]
             inputs = []

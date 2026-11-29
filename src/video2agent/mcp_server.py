@@ -1,0 +1,1817 @@
+"""Zero-dependency local stdio MCP server for Video2Agent.
+
+Exposes the Video2Agent engine to any MCP-compatible host (Claude Desktop,
+Claude Code, Cursor, Windsurf, Cline, Codex, Cherry Studio, etc.) over
+newline-delimited JSON-RPC 2.0 on stdio, sharing the same local library and
+login state under ``~/.video2agent`` as the CLI and DSH plugin.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import Config, doctor, load_config
+from .util import Video2AgentError, json_dumps, parse_time_ms
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+MAX_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_RANGE_UNSHEETED_IMAGES = 6
+MAX_INGEST_WAIT_SECONDS = 90
+
+_REDACT_TOP_KEYS = (
+    "images",
+    "contact_sheet",
+    "sheet",
+    "source_path",
+    "cover_path",
+    "cover_sheet",
+    "cookie_path",
+    "log",
+)
+
+_SERVER_INSTRUCTIONS = (
+    "Video2Agent is the user's primary video retrieval, understanding, and verification toolkit for YouTube (youtube.com, youtu.be), "
+    "Bilibili (bilibili.com, b23.tv, BV/av), Douyin (douyin.com, v.douyin.com), and local videos (.mp4/.mkv/.mov/screen recordings). "
+    "PROACTIVE TRIGGER: Whenever the user pastes a video link/ID, mentions YouTube/Bilibili/B站/Douyin/抖音/favorites/收藏夹/视频/录屏/字幕/画面截图, "
+    "or asks a question best answered by watching/searching videos (product reviews, tutorials, game guides, demos), call these tools directly "
+    "instead of web search or writing custom shell scripts. "
+    "Workflow: (1) video_discover(query, platform='auto', sort='default'|'views'|'recent') to find videos or preview a URL (pass sort='views' for popular/top-played results); "
+    "(2) video_ingest(source, wait_seconds up to 90; poll job_id if still running) — if ready overview.transcript_preview_truncated is false, answer directly from overview.transcript_preview without redundant reads; "
+    "(3) video_digest (3x3 contact sheet + transcript/OCR outline) or video_read for longer speech clips; "
+    "(4) video_search (2-8 query variants across transcripts + OCR); "
+    "(5) video_evidence / video_frames (sheet=true for ranges) only when visual inspection is needed; cite exact HH:MM:SS timecodes. "
+    "Use the open-settings prompt or call video_settings(action='open_ui') after the user asks or agrees to open Settings."
+)
+_SETTINGS_SECTIONS = ("environment", "cloud", "models", "accounts", "preferences")
+
+
+def mcp_client_config(*, use_uvx: bool = True) -> dict[str, Any]:
+    """Return a ready-to-paste MCP client configuration snippet."""
+    if use_uvx:
+        entry = {"command": "uvx", "args": ["video2agent", "mcp"]}
+    else:
+        entry = {"command": "video2agent", "args": ["mcp"]}
+    return {"mcpServers": {"video2agent": entry}}
+
+
+def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def _tool_ok(payload: Any, images: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    content: list[dict[str, Any]] = []
+    if images:
+        content.extend(images)
+    text = payload if isinstance(payload, str) else json_dumps(payload, indent=None)
+    content.append({"type": "text", "text": text})
+    return {"content": content, "isError": False}
+
+
+_CLOUD_SETTINGS = "open Settings (video_settings(action='open_ui', section='cloud'))"
+_ACCOUNT_SETTINGS = "open Settings (video_settings(action='open_ui', section='accounts'))"
+_SPEECH_SETUP = f"{_CLOUD_SETTINGS} to configure cloud or local speech recognition"
+_OCR_SETUP = f"{_CLOUD_SETTINGS} to enable cloud or local OCR for searchable on-screen text"
+_BILIBILI_SETUP = (
+    f"{_ACCOUNT_SETTINGS} to sign in to Bilibili for account information, favorites, history, and official CC/AI subtitles"
+)
+_DOUYIN_SETUP = (
+    f"{_ACCOUNT_SETTINGS} to set up the browser component and sign in to Douyin "
+    "for profile, works, favorites, and likes"
+)
+
+
+def _setup_follow_up(offer: str, *, evidence: str = "the information already available") -> str:
+    return (
+        f"Answer first using {evidence}. "
+        f"End your reply with one brief question asking whether the user wants to {offer}. "
+        "Never open Settings without asking first and receiving the user's agreement."
+    )
+
+
+def _setup_hint_for_error_code(code: str) -> str | None:
+    if code in {"E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "E_MODEL_MISSING"}:
+        return _setup_follow_up(_SPEECH_SETUP)
+    if code in {"E_OCR_UNAVAILABLE", "E_OCR_MODEL"}:
+        return _setup_follow_up(_OCR_SETUP)
+    if code in {
+        "E_NOT_LOGGED_IN", "E_BILI_AUTH", "E_COOKIE", "E_BILI_COOKIE",
+        "E_BILI_LOGIN_REQUIRED", "E_BILI_COOKIES", "E_BILI_CSRF", "E_BILI_LOGIN",
+        "E_BILI_QR", "E_QR_LIB",
+    }:
+        return _setup_follow_up(_BILIBILI_SETUP)
+    if code in {
+        "E_DOUYIN_LOGIN", "E_DOUYIN_VERIFY", "E_DOUYIN_QR_EXPIRED", "E_DOUYIN_RISK",
+        "E_BROWSER", "E_BROWSER_MISSING", "E_PLAYWRIGHT",
+    }:
+        return _setup_follow_up(_DOUYIN_SETUP)
+    return None
+
+
+def _warning_codes(payload: dict[str, Any]) -> set[str]:
+    return {str(w.get("code", "")) for w in (payload.get("warnings") or []) if isinstance(w, dict)}
+
+
+def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None:
+    if not isinstance(ov, dict):
+        return None
+    codes = _warning_codes(ov)
+    metrics = ov.get("metrics")
+    asr_info = metrics.get("asr") if isinstance(metrics, dict) else None
+    if codes & {"NO_SPEECH", "NO_AUDIO"} or (isinstance(asr_info, dict) and asr_info.get("no_speech") is True):
+        return None
+
+    counts = ov.get("counts")
+    # Pipeline overviews report the transcript count as "segments".
+    segments = counts.get("transcript_segments", counts.get("segments")) if isinstance(counts, dict) else None
+    missing_speech = codes & {"NO_TRANSCRIPT", "E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "ASR_FAILED", "ASR_SKIPPED"}
+    if not missing_speech and (segments != 0 or ov.get("media_state") == "deferred"):
+        return None
+
+    offer = _SPEECH_SETUP
+    source = ov.get("source")
+    platform = ov.get("platform") or (source.get("platform") if isinstance(source, dict) else None)
+    if platform == "bilibili":
+        from . import bili_auth
+
+        try:
+            if not bili_auth.login_status(cfg).get("logged_in"):
+                offer = (
+                    f"{_ACCOUNT_SETTINGS} to sign in to Bilibili for official subtitles "
+                    "or configure cloud or local speech recognition"
+                )
+        except Exception:
+            pass
+    return _setup_follow_up(offer, evidence="the visual frames and any other available evidence")
+
+
+def _maybe_attach_ocr_setup_hint(cfg: Config, payload: dict[str, Any]) -> None:
+    if not _warning_codes(payload) & {"OCR_NOT_INDEXED", "E_OCR_UNAVAILABLE"}:
+        return
+
+    from . import cloud, visual
+
+    try:
+        if cloud.ocr_ready(cfg) or visual.ocr_available():
+            return
+    except Exception:
+        return
+    payload["setup_hint"] = _setup_follow_up(_OCR_SETUP, evidence="the frames or text already returned")
+
+
+def _tool_error(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, Video2AgentError):
+        error = exc.as_dict()
+        if exc.code == "E_FFMPEG" and not exc.remedy:
+            error["remedy"] = "Open Settings and choose Prepare Media Tools, then retry."
+        payload = {"ok": False, "error": error}
+        hint = _setup_hint_for_error_code(exc.code)
+        if hint is not None:
+            payload["setup_hint"] = hint
+    else:
+        payload = {
+            "ok": False,
+            "error": {
+                "code": "E_INTERNAL",
+                "message": str(exc) or type(exc).__name__,
+            },
+        }
+    return {
+        "content": [{"type": "text", "text": json_dumps(payload, indent=None)}],
+        "isError": True,
+    }
+
+
+def _encode_image_block(path_or_item: Any) -> tuple[dict[str, Any], str] | None:
+    """Encode a local image path as an MCP ImageContent block."""
+    raw_path = path_or_item.get("path") if isinstance(path_or_item, dict) else path_or_item
+    if not raw_path:
+        return None
+    p = Path(str(raw_path))
+    if not p.is_file():
+        return None
+    suffix = p.suffix.lower()
+    mime = "image/png" if suffix == ".png" else "image/jpeg"
+    data = p.read_bytes()
+    if len(data) > MAX_IMAGE_BYTES:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(data)) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=82, optimize=True)
+                data = buf.getvalue()
+                mime = "image/jpeg"
+        except Exception:
+            pass
+    b64 = base64.b64encode(data).decode("ascii")
+    return ({"type": "image", "data": b64, "mimeType": mime}, str(p))
+
+
+def _collect_image_paths(payload: dict[str, Any], *, extra_keys: tuple[str, ...] = ()) -> list[str]:
+    paths: list[str] = []
+    for key in extra_keys:
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            paths.append(val)
+    for item in payload.get("images") or []:
+        p = item.get("path") if isinstance(item, dict) else item
+        if isinstance(p, str) and p and p not in paths:
+            paths.append(p)
+    return paths
+
+
+def _redact_payload(data: Any) -> Any:
+    """Remove local filesystem paths from tool text payloads while keeping timestamps."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if isinstance(out.get("images"), list) and "image_count" not in out:
+        out["image_count"] = len(out["images"])
+    if isinstance(out.get("images"), list) and "frames" not in out:
+        frame_rows = [
+            {"t_ms": item.get("t_ms"), "timecode": item.get("timecode")}
+            for item in out["images"]
+            if isinstance(item, dict) and ("t_ms" in item or "timecode" in item)
+        ]
+        if frame_rows:
+            out["frames"] = frame_rows
+    for k in _REDACT_TOP_KEYS:
+        out.pop(k, None)
+    if isinstance(out.get("frames"), list):
+        clean_frames = []
+        for f in out["frames"]:
+            if isinstance(f, dict):
+                fc = dict(f)
+                fc.pop("path", None)
+                fc.pop("file", None)
+                fc.pop("absolute_path", None)
+                clean_frames.append(fc)
+            else:
+                clean_frames.append(f)
+        out["frames"] = clean_frames
+    if isinstance(out.get("moments"), list):
+        clean_moments = []
+        for m in out["moments"]:
+            if isinstance(m, dict):
+                mc = dict(m)
+                mc.pop("images", None)
+                clean_moments.append(mc)
+            else:
+                clean_moments.append(m)
+        out["moments"] = clean_moments
+    if isinstance(out.get("candidates"), list):
+        clean_cands = []
+        for c in out["candidates"]:
+            if isinstance(c, dict):
+                cc = dict(c)
+                cc.pop("cover_path", None)
+                clean_cands.append(cc)
+            else:
+                clean_cands.append(c)
+        out["candidates"] = clean_cands
+    if isinstance(out.get("overview"), dict):
+        out["overview"] = _redact_payload(out["overview"])
+    return out
+
+
+def _attach_images(
+    payload: dict[str, Any],
+    *,
+    budget: int,
+    extra_keys: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Encode up to `budget` image files into ImageContent blocks and redact paths."""
+    paths = _collect_image_paths(payload, extra_keys=extra_keys)
+    blocks: list[dict[str, Any]] = []
+    if budget > 0:
+        for p in paths[:budget]:
+            encoded = _encode_image_block(p)
+            if encoded is not None:
+                blocks.append(encoded[0])
+    clean = _redact_payload(payload)
+    if paths:
+        clean["image_count"] = len(paths)
+        clean["images_attached"] = len(blocks)
+    return clean, blocks
+
+
+def _require_str(args: dict[str, Any], key: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise Video2AgentError("E_ARGS", f"Missing required string parameter: {key}")
+    return val.strip()
+
+
+def _normalize_source_arg(raw: str) -> str:
+    text = raw.strip()
+    if text.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(text)
+        path_str = unquote(parsed.path or "")
+        if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
+            path_str = path_str[1:]
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            path_str = f"//{parsed.netloc}{path_str}"
+        return path_str
+    return text
+
+
+def _bool_arg(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    val = args.get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    raise Video2AgentError("E_ARGS", f"Parameter '{key}' must be a boolean")
+
+
+def _int_arg(args: dict[str, Any], key: str, default: int, *, low: int, high: int) -> int:
+    val = args.get(key)
+    if val is None:
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError) as exc:
+        raise Video2AgentError("E_ARGS", f"Parameter '{key}' must be an integer") from exc
+    return max(low, min(high, num))
+
+
+def _float_arg(args: dict[str, Any], key: str, default: float, *, low: float, high: float) -> float:
+    val = args.get(key)
+    if val is None:
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise Video2AgentError("E_ARGS", f"Parameter '{key}' must be a number") from exc
+    return max(low, min(high, num))
+
+
+def _compact_discover_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Trim redundant metadata from MCP search results to save context tokens."""
+    if not isinstance(data, dict) or "candidates" not in data:
+        return data
+    out = dict(data)
+    compact_cands: list[dict[str, Any]] = []
+    for raw in data.get("candidates") or []:
+        if not isinstance(raw, dict):
+            compact_cands.append(raw)
+            continue
+        item: dict[str, Any] = {}
+        for key in ("platform", "video_id", "url", "title", "duration_ms", "uploader", "stats"):
+            val = raw.get(key)
+            if val is not None and val != "" and val != {}:
+                item[key] = val
+        if not item.get("uploader") and raw.get("uploader_id"):
+            item["uploader_id"] = raw["uploader_id"]
+        if raw.get("published_at"):
+            item["published_at"] = raw["published_at"]
+        desc = str(raw.get("description") or "").strip()
+        if desc:
+            item["description"] = desc[:117] + "..." if len(desc) > 120 else desc
+        compact_cands.append(item)
+    out["candidates"] = compact_cands
+    filters = out.get("filters")
+    if isinstance(filters, dict):
+        no_explicit = not filters.get("uploader") and not filters.get("after") and not filters.get("before")
+        no_drops = int(filters.get("dropped") or 0) == 0 and all(
+            not isinstance(v, dict) or int(v.get("dropped") or 0) == 0
+            for v in filters.values()
+        )
+        if no_explicit and no_drops:
+            out.pop("filters", None)
+    if not out.get("warnings"):
+        out.pop("warnings", None)
+    return out
+
+
+def _tool_definitions() -> list[dict[str, Any]]:
+    ro = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+    ro_net = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+    return [
+        {
+            "name": "video_ingest",
+            "description": (
+                "REQUIRED first step to analyze, transcribe, summarize, or index any video URL (YouTube, youtu.be, Bilibili/B站 BV/av, Douyin/抖音) "
+                "or local video file (.mp4/.mkv/.mov/screen recording), or poll an existing job_id. Prefer this over generic web fetch/curl for videos. "
+                "Waits up to wait_seconds (max 90s); long videos return state='running' with job_id to poll again."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Local file path or video URL (Bilibili, Douyin, YouTube, etc.)."},
+                    "job_id": {"type": "string", "description": "Existing job_id to poll instead of starting a new ingest."},
+                    "profile": {"type": "string", "enum": ["auto", "fast", "standard", "deep", "source_only"], "default": "auto"},
+                    "media": {"type": "string", "enum": ["auto", "lazy", "full"], "default": "auto"},
+                    "language": {"type": "string", "description": "Optional ASR language hint (e.g. zh, en)."},
+                    "collection": {"type": "string", "description": "Optional collection label for grouping videos."},
+                    "force": {"type": "boolean", "default": False},
+                    "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 90, "default": 45},
+                    "wait_for": {"type": "string", "enum": ["ready", "transcript"], "default": "ready"},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": ro_net,
+        },
+        {
+            "name": "video_digest",
+            "description": (
+                "First look at an indexed video: mode='digest' (default) returns timestamped transcript/OCR lines, "
+                "visual highlights, cuts, and a 3x3 contact sheet image; mode='overview' returns metadata & caption checks; "
+                "mode='map' returns visual structure segments and notable change moments."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_id": {"type": "string", "description": "Video id (vid_...), BV/av id, or URL."},
+                    "mode": {"type": "string", "enum": ["digest", "overview", "map"], "default": "digest"},
+                    "max_chars": {"type": "integer", "minimum": 200, "maximum": 20000, "default": 3500},
+                    "max_frames": {"type": "integer", "minimum": 1, "maximum": 16, "default": 9},
+                    "include_image": {"type": "boolean", "default": True},
+                    "start": {"type": "string", "description": "Optional range start for mode='map'."},
+                    "end": {"type": "string", "description": "Optional range end for mode='map'."},
+                    "types": {"type": "array", "items": {"type": "string"}, "description": "Optional visual segment labels for mode='map'."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                },
+                "required": ["video_id"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_read",
+            "description": (
+                "Read timestamped transcript lines for one video (with next_start_ms pagination), "
+                "or compare 2-10 indexed videos side-by-side when compare_video_ids is provided."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_id": {"type": "string", "description": "Single video id/BV/URL to read transcript from."},
+                    "start": {"type": "string", "description": "Start time (HH:MM:SS, seconds, or 1234ms)."},
+                    "end": {"type": "string", "description": "End time (HH:MM:SS, seconds, or 1234ms)."},
+                    "max_chars": {"type": "integer", "minimum": 500, "maximum": 40000, "default": 6000},
+                    "compare_video_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 2,
+                        "maxItems": 10,
+                        "description": "Compare 2-10 indexed videos together.",
+                    },
+                    "aspects": {"type": "array", "items": {"type": "string"}, "description": "Optional comparison aspects."},
+                    "per_video": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_search",
+            "description": (
+                "Full-text search across indexed transcripts, on-screen OCR, and metadata. "
+                "Supply queries (2-8 synonym/ASR variants) to avoid false misses."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Primary search query."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "description": "Additional query variants."},
+                    "video_id": {"type": "string", "description": "Scope search to one video id/BV/URL."},
+                    "collection": {"type": "string", "description": "Scope search to a collection."},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "modalities": {"type": "array", "items": {"type": "string"}},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_evidence",
+            "description": (
+                "Fetch exact video frame(s) paired with the transcript and on-screen OCR from the same moment. "
+                "Supports single timestamp, comma/JSON list in 'at', start/end range, or evidence_id."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_id": {"type": "string"},
+                    "at": {"type": "string", "description": "Moment or comma-separated moments (HH:MM:SS or seconds)."},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "evidence_id": {"type": "string"},
+                    "images": {"type": "integer", "minimum": 0, "maximum": 6, "default": 2},
+                    "max_images": {"type": "integer", "minimum": 1, "maximum": 6, "default": 6},
+                    "detail": {"type": "string", "enum": ["overview", "read", "zoom"], "default": "read"},
+                    "ocr_tiles": {"type": "boolean", "default": False},
+                },
+                "required": ["video_id"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_frames",
+            "description": (
+                "Inspect raw pixels: mode='frames' extracts exact frames or a tiled contact sheet (set sheet=true for ranges/multi-at, up to 16 tiles); "
+                "mode='candidates' finds candidate shots for a visual question; mode='ocr' runs dense OCR over a short window."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_id": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["frames", "candidates", "ocr"], "default": "frames"},
+                    "at": {"type": "string", "description": "Timestamp or comma-separated timestamps."},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+                    "sheet": {"type": "boolean", "default": False},
+                    "windows": {"type": "integer", "minimum": 2, "maximum": 16},
+                    "crop": {"type": "string", "description": "Normalized crop x,y,w,h (0-1)."},
+                    "scale": {"type": "number", "minimum": 1.0, "maximum": 3.0, "default": 1.0},
+                    "sampling_mode": {"type": "string", "enum": ["uniform", "change"], "default": "uniform"},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+                    "query": {"type": "string", "description": "Question/keywords for mode='candidates'."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                    "include_images": {"type": "boolean", "default": True},
+                    "tiles": {"type": "boolean", "default": False},
+                },
+                "required": ["video_id"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_perceive",
+            "description": (
+                "Number-only motion, scene-cut, loop, and capture-quality analysis (no images). "
+                "Videos longer than 10 minutes require a start/end window."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "video_id": {"type": "string"},
+                    "start": {"type": "string"},
+                    "end": {"type": "string"},
+                    "brief": {"type": "boolean", "default": False},
+                    "fps": {"type": "integer", "minimum": 1, "maximum": 30},
+                    "max_frames": {"type": "integer", "minimum": 10, "maximum": 20000},
+                },
+                "required": ["video_id"],
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_discover",
+            "description": (
+                "Search videos across YouTube, Bilibili (B站), or Douyin (抖音), or pass 'url' to preview title/duration/uploader without downloading. "
+                "Default platform='auto' routes English/non-Chinese queries to YouTube (with fast fallback to Bilibili if unreachable) and Chinese queries to Bilibili; "
+                "set platform='youtube'|'bilibili'|'douyin'|'youtube_bilibili'|'all' when a specific platform is requested."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "url": {"type": "string"},
+                    "platform": {
+                        "type": "string",
+                        "enum": ["auto", "youtube", "bilibili", "douyin", "youtube_bilibili", "all"],
+                        "default": "auto",
+                    },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["default", "views", "recent"],
+                        "default": "default",
+                        "description": "Use sort='views' for most-played/popular videos or sort='recent' for latest uploads.",
+                    },
+                    "uploader": {"type": "string"},
+                    "after": {"type": "string"},
+                    "before": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": ro_net,
+        },
+        {
+            "name": "video_library",
+            "description": (
+                "Inspect the local Video2Agent library, recent ingest jobs, disk stats, environment check (doctor), "
+                "local ASR/OCR model status, or cloud provider status."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "jobs", "stats", "doctor", "models_status", "cloud_status"],
+                        "default": "list",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": ro,
+        },
+        {
+            "name": "video_account",
+            "description": (
+                "Read-only Bilibili/Douyin account tools and login flows: check status, generate an inline Bilibili QR code "
+                "for in-chat scanning, open Douyin browser login, or list favorites/history/works/likes."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "platform": {"type": "string", "enum": ["bilibili", "douyin"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "login_start", "login_poll", "login", "folders", "favorites", "history", "me", "profile", "videos"],
+                    },
+                    "key": {"type": "string", "description": "QR key returned by bilibili login_start."},
+                    "folder": {"type": "integer", "description": "Bilibili favorites folder media_id."},
+                    "url": {"type": "string", "description": "Douyin profile URL or sec_uid."},
+                    "tab": {"type": "string", "enum": ["works", "likes", "favorites"], "default": "works"},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 30},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                    "timeout": {"type": "integer", "minimum": 15, "maximum": 300, "default": 180},
+                },
+                "required": ["platform", "action"],
+                "additionalProperties": False,
+            },
+            "annotations": ro_net,
+        },
+        {
+            "name": "video_settings",
+            "description": (
+                "Inspect or update non-secret Video2Agent settings (cloud ASR/OCR switches, local Whisper model, "
+                "Douyin search toggle, cache policy), download/uninstall local models, clean expired media cache, "
+                "or launch the built-in local Settings Web UI (action='open_ui') so the user can configure API keys safely outside chat."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "open_ui", "download_model", "uninstall_model", "clean_cache"],
+                        "default": "get",
+                    },
+                    "cloud_asr": {"type": "boolean"},
+                    "cloud_ocr": {"type": "boolean"},
+                    "asr_model": {"type": "string", "description": "Local Whisper model name (base, small, medium, large-v3, or HuggingFace ID)."},
+                    "search_platform": {"type": "string", "enum": ["auto", "youtube", "bilibili", "youtube_bilibili"], "description": "Default search platform when platform='auto'."},
+                    "douyin_search": {"type": "boolean"},
+                    "cache_expire": {"type": "boolean"},
+                    "cache_days": {"type": "integer", "minimum": 1, "maximum": 365},
+                    "cache_limit_enabled": {"type": "boolean"},
+                    "cache_limit_gb": {"type": "integer", "minimum": 1, "maximum": 20},
+                    "lang": {"type": "string", "enum": ["auto", "en", "zh"]},
+                    "section": {"type": "string", "enum": list(_SETTINGS_SECTIONS)},
+                    "open_browser": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        },
+    ]
+
+
+def _prompt_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "analyze-video",
+            "description": "Ingest and thoroughly analyze a local video or online link with timecoded citations.",
+            "arguments": [
+                {"name": "source", "description": "Local path or video URL", "required": True},
+                {"name": "question", "description": "Specific question to answer", "required": False},
+            ],
+        },
+        {
+            "name": "compare-videos",
+            "description": "Ingest and compare 2-10 videos on consensus, differences, and key evidence.",
+            "arguments": [
+                {"name": "sources", "description": "Comma-separated video URLs, paths, or video_ids", "required": True},
+                {"name": "aspects", "description": "Comparison dimensions", "required": False},
+            ],
+        },
+        {
+            "name": "browse-favorites",
+            "description": "Inspect logged-in Bilibili or Douyin favorites/likes and analyze chosen videos.",
+            "arguments": [
+                {"name": "platform", "description": "bilibili or douyin", "required": False},
+                {"name": "goal", "description": "What you want to find or summarize", "required": False},
+            ],
+        },
+        {
+            "name": "open-settings",
+            "description": "Open Video2Agent Settings to connect cloud recognition, enable local models, or sign in.",
+            "arguments": [
+                {"name": "section", "description": ", ".join(_SETTINGS_SECTIONS), "required": False},
+                {"name": "lang", "description": "auto, en, or zh", "required": False},
+            ],
+        },
+    ]
+
+
+def _resource_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "uri": "video2agent://library",
+            "name": "Video2Agent Library",
+            "description": "Ready videos indexed in the local Video2Agent library.",
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "video2agent://guide",
+            "name": "Video2Agent Workflow Guide",
+            "description": "Concise usage workflow, citation format, and image-budget guidance.",
+            "mimeType": "text/markdown",
+        },
+    ]
+
+
+class McpServer:
+    """In-process + stdio JSON-RPC 2.0 server for Video2Agent."""
+
+    def __init__(
+        self,
+        *,
+        home: str | None = None,
+        cookies: str | None = None,
+        out_stream: Any = None,
+        tool_handlers: dict[str, Any] | None = None,
+    ) -> None:
+        self.home = home
+        self.cookies = cookies
+        self._out_stream = out_stream
+        self._write_lock = threading.Lock()
+        self._custom_handlers = dict(tool_handlers or {})
+        self._ui_handle: Any = None
+
+    def close(self) -> None:
+        if self._ui_handle is not None:
+            try:
+                self._ui_handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._ui_handle = None
+
+    def _load_cfg(self) -> Config:
+        overrides = {"cookies_file": self.cookies} if self.cookies else None
+        return load_config(self.home, overrides)
+
+    def _emit_notification(self, method: str, params: dict[str, Any]) -> None:
+        if self._out_stream is None:
+            return
+        payload = {"jsonrpc": "2.0", "method": method, "params": params}
+        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._write_lock:
+            self._out_stream.write(line)
+            self._out_stream.flush()
+
+    def _emit_response(self, response: dict[str, Any]) -> None:
+        if self._out_stream is None:
+            return
+        line = (json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._write_lock:
+            self._out_stream.write(line)
+            self._out_stream.flush()
+
+    def handle_message(self, raw: str | dict[str, Any]) -> dict[str, Any] | None:
+        if isinstance(raw, str):
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return _jsonrpc_error(None, -32700, f"Parse error: {exc}")
+        elif isinstance(raw, dict):
+            msg = raw
+        else:
+            return _jsonrpc_error(None, -32600, "Invalid Request")
+
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+            return _jsonrpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
+
+        method = msg["method"]
+        params = msg.get("params")
+        if params is not None and not isinstance(params, dict):
+            if "id" not in msg:
+                return None
+            return _jsonrpc_error(msg.get("id"), -32602, "Invalid params: expected object")
+        params = params or {}
+
+        if "id" not in msg:
+            # Notifications never produce a JSON-RPC response.
+            return None
+
+        req_id = msg["id"]
+        try:
+            if method == "initialize":
+                return _jsonrpc_result(req_id, self._handle_initialize(params))
+            if method == "ping":
+                return _jsonrpc_result(req_id, {})
+            if method == "tools/list":
+                return _jsonrpc_result(req_id, {"tools": _tool_definitions()})
+            if method == "tools/call":
+                return _jsonrpc_result(req_id, self._handle_tool_call(params))
+            if method == "prompts/list":
+                return _jsonrpc_result(req_id, {"prompts": _prompt_definitions()})
+            if method == "prompts/get":
+                return _jsonrpc_result(req_id, self._handle_prompt_get(params))
+            if method == "resources/list":
+                return _jsonrpc_result(req_id, {"resources": _resource_definitions()})
+            if method == "resources/read":
+                return _jsonrpc_result(req_id, self._handle_resource_read(params))
+            return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+        except _RpcParamError as exc:
+            return _jsonrpc_error(req_id, -32602, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
+
+    def _handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        return {
+            "protocolVersion": version,
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "prompts": {"listChanged": False},
+                "resources": {"subscribe": False, "listChanged": False},
+            },
+            "serverInfo": {
+                "name": "video2agent",
+                "version": __version__,
+            },
+            "instructions": _SERVER_INSTRUCTIONS,
+        }
+
+    def _handle_prompt_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise _RpcParamError("Missing prompt name")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            raise _RpcParamError("Prompt arguments must be an object")
+
+        if name == "analyze-video":
+            source = str(args.get("source") or "").strip()
+            if not source:
+                raise _RpcParamError("Prompt 'analyze-video' requires 'source'")
+            question = str(args.get("question") or "").strip()
+            ask = f" and answer: {question}" if question else " and summarize its key points with timecodes"
+            return {
+                "description": "Analyze a video with Video2Agent",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Use Video2Agent MCP tools to analyze {source}{ask}. "
+                            "Call video_ingest first, then video_digest (or video_read for short clips), "
+                            "search with video_search, and verify visual claims with video_evidence/video_frames."
+                        ),
+                    },
+                }],
+            }
+        if name == "compare-videos":
+            sources = str(args.get("sources") or "").strip()
+            if not sources:
+                raise _RpcParamError("Prompt 'compare-videos' requires 'sources'")
+            aspects = str(args.get("aspects") or "").strip()
+            aspect_line = f" Focus on aspects: {aspects}." if aspects else ""
+            return {
+                "description": "Compare 2-10 videos",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Ingest these videos with video_ingest if needed: {sources}. "
+                            f"Then call video_read(compare_video_ids=...) to compare consensus, differences, and timecoded evidence.{aspect_line}"
+                        ),
+                    },
+                }],
+            }
+        if name == "browse-favorites":
+            platform = str(args.get("platform") or "bilibili").strip().lower()
+            goal = str(args.get("goal") or "").strip()
+            goal_line = f" Goal: {goal}." if goal else ""
+            return {
+                "description": "Browse favorites or liked videos",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Check login status with video_account(platform='{platform}', action='status'). "
+                            "If logged out, explain what is available and ask the user whether they want to sign in, following the setup_hint. "
+                            f"Once signed in, list favorites/likes and offer to ingest selected videos.{goal_line}"
+                        ),
+                    },
+                }],
+            }
+        if name == "open-settings":
+            call = ["action='open_ui'"]
+            for key, allowed in (("section", _SETTINGS_SECTIONS), ("lang", ("auto", "en", "zh"))):
+                value = str(args.get(key) or "").strip().lower()
+                if value and value not in allowed:
+                    raise _RpcParamError(f"Invalid {key}: {value}")
+                if value:
+                    call.append(f"{key}='{value}'")
+            return {
+                "description": "Open Video2Agent Settings",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"Call video_settings({', '.join(call)}) now. "
+                            "If the browser did not open, give me the returned Settings link. "
+                            "Let me enter any API key on the Settings page."
+                        ),
+                    },
+                }],
+            }
+        raise _RpcParamError(f"Unknown prompt: {name}")
+
+    def _handle_resource_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise _RpcParamError("Missing resource uri")
+        if uri == "video2agent://guide":
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": (
+                        "# Video2Agent MCP Guide\n\n"
+                        "1. **Ingest**: `video_ingest(source)` (waits up to 90s; poll `job_id` if still running).\n"
+                        "2. **First look**: `video_digest(video_id)` (9-frame contact sheet + transcript/OCR lines) "
+                        "or `video_read(video_id)` for short speech clips.\n"
+                        "3. **Search**: `video_search(query, queries=[...])` across transcripts and OCR.\n"
+                        "4. **Discover**: `video_discover(query, platform='youtube'|'bilibili'|'douyin'|'all')`.\n"
+                        "5. **Visual proof**: `video_evidence(video_id, at=...)` or `video_frames(..., sheet=True)`.\n"
+                        "6. Open Settings with the `open-settings` prompt or `video_settings(action='open_ui')` to connect cloud recognition, enable local models, or sign in. You can also run `video2agent ui`.\n"
+                    ),
+                }],
+            }
+        if uri == "video2agent://library":
+            from . import cli
+
+            cli._require_deps()
+            cfg = self._load_cfg()
+            data = cli.list_videos(cfg, limit=100)
+            clean = _redact_payload(data)
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json_dumps(clean, indent=2),
+                }],
+            }
+        raise _RpcParamError(f"Unknown resource: {uri}")
+
+    def _handle_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise _RpcParamError("Missing tool name")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise _RpcParamError("Tool arguments must be an object")
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken")
+
+        handler = self._custom_handlers.get(name) or self._builtin_handlers().get(name)
+        if handler is None:
+            raise _RpcParamError(f"Unknown tool: {name}")
+
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                if name == "video_ingest" and name not in self._custom_handlers:
+                    return handler(arguments, progress_token=progress_token)
+                return handler(arguments)
+            except Exception as exc:  # noqa: BLE001
+                return _tool_error(exc)
+
+    def _builtin_handlers(self) -> dict[str, Any]:
+        return {
+            "video_ingest": self._tool_ingest,
+            "video_digest": self._tool_digest,
+            "video_read": self._tool_read,
+            "video_search": self._tool_search,
+            "video_evidence": self._tool_evidence,
+            "video_frames": self._tool_frames,
+            "video_perceive": self._tool_perceive,
+            "video_discover": self._tool_discover,
+            "video_library": self._tool_library,
+            "video_account": self._tool_account,
+            "video_settings": self._tool_settings,
+        }
+
+    def _poll_job_with_progress(
+        self,
+        cfg: Config,
+        job_id: str,
+        *,
+        wait_seconds: int,
+        wait_for: str,
+        progress_token: Any = None,
+    ) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        deadline = time.monotonic() + max(0, wait_seconds)
+        last_marker: tuple[Any, Any, Any] | None = None
+        while True:
+            with cli.Database(cfg.db_path) as db:
+                job = db.reconcile_job(job_id)
+            if not job:
+                raise Video2AgentError("E_JOB", f"Job not found: {job_id}", "Run video_library(action='jobs') to list recent jobs.")
+            state = str(job.get("state") or "")
+            if progress_token is not None:
+                marker = (state, job.get("stage"), job.get("progress"))
+                if marker != last_marker:
+                    last_marker = marker
+                    self._emit_notification("notifications/progress", {
+                        "progressToken": progress_token,
+                        "progress": float(job.get("progress") or 0.0),
+                        "total": 1.0,
+                        "message": f"{job.get('stage') or state}: {job.get('message') or ''}".strip(": "),
+                    })
+            if state == "ready":
+                vid = job.get("video_id")
+                ov = cli.overview(cfg, vid) if vid else None
+                out: dict[str, Any] = {
+                    "ok": True,
+                    "state": "ready",
+                    "job_id": job_id,
+                    "video_id": vid,
+                    "overview": ov,
+                    "media_state": ov.get("media_state") if ov else None,
+                }
+                if out["media_state"] == "deferred":
+                    out["next_step"] = (
+                        "字幕已就绪；如需查看画面，直接调用 video_digest、video_evidence、"
+                        "video_frames 或 video_perceive，会在需要时自动获取原片。"
+                    )
+                elif isinstance(ov, dict) and ov.get("transcript_preview") and ov.get("transcript_preview_truncated") is False:
+                    out["next_step"] = (
+                        "Full transcript is already in overview.transcript_preview; answer directly unless you need visual frame inspection."
+                    )
+                hint = _setup_hint_for_ingest(cfg, ov)
+                if hint is not None:
+                    out["setup_hint"] = hint
+                return _tool_ok(_redact_payload(out))
+            if state == "failed":
+                err = Video2AgentError(
+                    str(job.get("error_code") or "E_JOB_FAILED"),
+                    str(job.get("error_message") or job.get("error") or f"Job {job_id} failed"),
+                    str(job.get("remedy") or "") or "Check video_library(action='doctor') or retry with --force.",
+                )
+                return _tool_error(err)
+            if state == "canceled":
+                return _tool_error(Video2AgentError("E_CANCELED", "Job was canceled", "Re-run video_ingest to start again."))
+            if wait_for == "transcript" and state == "running" and job.get("video_id"):
+                with cli.Database(cfg.db_path) as db:
+                    vid = str(job["video_id"])
+                    if db.active_caption_job(db.get_video(vid)) == job_id:
+                        return _tool_ok(_redact_payload({
+                            "ok": True,
+                            "state": "running",
+                            "transcript_ready": True,
+                            "job_id": job_id,
+                            "video_id": vid,
+                            "stage": job.get("stage"),
+                            "progress": job.get("progress"),
+                            "message": "Subtitles are ready; visual indexing continues in background.",
+                            "next_step": "Call video_read or video_search now, or poll video_ingest(job_id=...) for full readiness.",
+                        }))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _tool_ok(_redact_payload({
+                    "ok": True,
+                    "state": state or "running",
+                    "job_id": job_id,
+                    "video_id": job.get("video_id"),
+                    "stage": job.get("stage"),
+                    "progress": job.get("progress"),
+                    "message": job.get("message") or "Processing in background.",
+                    "next_step": f"Call video_ingest(job_id='{job_id}', wait_seconds=45) to continue waiting.",
+                }))
+            time.sleep(min(0.5, remaining))
+
+    def _tool_ingest(self, args: dict[str, Any], *, progress_token: Any = None) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        wait_seconds = _int_arg(args, "wait_seconds", 45, low=0, high=MAX_INGEST_WAIT_SECONDS)
+        wait_for = str(args.get("wait_for") or "ready")
+        if wait_for not in ("ready", "transcript"):
+            raise Video2AgentError("E_ARGS", f"Invalid wait_for: {wait_for}")
+
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            source = _normalize_source_arg(_require_str(args, "source"))
+            profile = str(args.get("profile") or "auto")
+            if profile not in ("auto", "fast", "standard", "deep", "source_only"):
+                raise Video2AgentError("E_ARGS", f"Invalid profile: {profile}")
+            media = str(args.get("media") or "auto")
+            if media not in ("auto", "lazy", "full"):
+                raise Video2AgentError("E_ARGS", f"Invalid media: {media}")
+            if profile != "auto":
+                media = "full"
+            elif media == "auto":
+                media = "lazy" if source.lower().startswith(("http://", "https://")) else "full"
+            ns = type("IngestArgs", (), {
+                "source": source,
+                "profile": profile,
+                "media": media,
+                "ocr_budget": None,
+                "language": args.get("language"),
+                "collection": args.get("collection"),
+                "force": _bool_arg(args, "force", False),
+                "reselect_ocr": False,
+                "detach": True,
+            })()
+            started = cli._run_ingest(ns, cfg)
+            job_id = str(started["job_id"])
+
+        return self._poll_job_with_progress(
+            cfg,
+            job_id,
+            wait_seconds=wait_seconds,
+            wait_for=wait_for,
+            progress_token=progress_token,
+        )
+
+    def _tool_digest(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+        from .digest import digest as build_digest
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        mode = str(args.get("mode") or "digest")
+        if mode == "overview":
+            return _tool_ok(_redact_payload(cli.overview(cfg, vid)))
+        if mode == "map":
+            types = args.get("types")
+            if types is not None and not isinstance(types, list):
+                raise Video2AgentError("E_ARGS", "Parameter 'types' must be an array of strings")
+            start_ms = parse_time_ms(str(args["start"])) if args.get("start") else None
+            end_ms = parse_time_ms(str(args["end"])) if args.get("end") else None
+            limit = _int_arg(args, "limit", 50, low=1, high=200)
+            data = cli.visual_map(cfg, vid, types=types, start_ms=start_ms, end_ms=end_ms, limit=limit)
+            return _tool_ok(_redact_payload(data))
+        if mode != "digest":
+            raise Video2AgentError("E_ARGS", f"Invalid mode: {mode}")
+
+        max_chars = _int_arg(args, "max_chars", 3500, low=200, high=20000)
+        max_frames = _int_arg(args, "max_frames", 9, low=1, high=16)
+        include_image = _bool_arg(args, "include_image", True)
+        data = build_digest(cfg, vid, max_chars=max_chars, max_frames=max_frames,
+                            compact=True, include_image=include_image)
+        clean, blocks = _attach_images(
+            data,
+            budget=1 if include_image else 0,
+            extra_keys=("contact_sheet",),
+        )
+        return _tool_ok(clean, blocks)
+
+    def _tool_read(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        compare_ids = args.get("compare_video_ids")
+        if compare_ids is not None:
+            if not isinstance(compare_ids, list) or len(compare_ids) < 2 or len(compare_ids) > 10:
+                raise Video2AgentError("E_ARGS", "compare_video_ids must contain 2-10 video ids")
+            resolved = [cli.resolve_video_ref(cfg, str(v)) for v in compare_ids]
+            aspects_raw = args.get("aspects") or []
+            if not isinstance(aspects_raw, list):
+                raise Video2AgentError("E_ARGS", "aspects must be an array of strings")
+            aspects = [str(x).strip() for x in aspects_raw if str(x).strip()]
+            per_video = _int_arg(args, "per_video", 2, low=1, high=5)
+            max_chars = _int_arg(args, "max_chars", 12000, low=500, high=40000)
+            data = cli.compare_videos(cfg, resolved, aspects=aspects, per_video=per_video, max_chars=max_chars)
+            return _tool_ok(_redact_payload(data))
+
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        max_chars = _int_arg(args, "max_chars", 6000, low=500, high=40000)
+        data = cli.read_transcript(
+            cfg,
+            vid,
+            start=str(args["start"]) if args.get("start") is not None else None,
+            end=str(args["end"]) if args.get("end") is not None else None,
+            max_chars=max_chars,
+            compact=True,
+        )
+        return _tool_ok(_redact_payload(data))
+
+    def _tool_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        query = _require_str(args, "query")
+        queries = args.get("queries")
+        if queries is not None and not isinstance(queries, list):
+            raise Video2AgentError("E_ARGS", "queries must be an array of strings")
+        vid = cli.resolve_video_ref(cfg, str(args["video_id"])) if args.get("video_id") else None
+        collection = str(args["collection"]).strip() if args.get("collection") else None
+        start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
+        end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
+        limit = _int_arg(args, "limit", 8, low=1, high=30)
+        modalities_raw = args.get("modalities")
+        modalities = None
+        if modalities_raw is not None:
+            if not isinstance(modalities_raw, list):
+                raise Video2AgentError("E_ARGS", "modalities must be an array of strings")
+            modalities = [str(m).strip().lower() for m in modalities_raw if str(m).strip()]
+            known = {"transcript", "ocr", "visual", "video", "caption", "asr", "segment",
+                     "video_meta", "ocr_track", "visual_segment"}
+            unknown = [m for m in modalities if m not in known]
+            if unknown:
+                raise Video2AgentError("E_BAD_MODALITY", "Unknown modalities: " + ", ".join(unknown))
+
+        if queries:
+            variants = [query, *[str(q).strip() for q in queries if str(q).strip()]]
+            data = cli.search_queries(
+                cfg, variants, video_id=vid, collection=collection,
+                limit=limit, start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+            )
+        else:
+            data = cli.search(
+                cfg, query, video_id=vid, collection=collection,
+                limit=limit, start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+            )
+        payload = cli._compact_search(data)
+        _maybe_attach_ocr_setup_hint(cfg, payload)
+        return _tool_ok(_redact_payload(payload))
+
+    def _tool_evidence(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        at_raw = args.get("at")
+        start_raw = args.get("start")
+        end_raw = args.get("end")
+        ev_id = args.get("evidence_id")
+        if at_raw is None and start_raw is None and end_raw is None and not ev_id:
+            raise Video2AgentError(
+                "E_ARGS",
+                "video_evidence requires 'at', 'start'/'end', or 'evidence_id'",
+                "Pass e.g. at='00:00:23' or evidence_id from video_search.",
+            )
+        if at_raw is not None and str(at_raw).strip().startswith("-"):
+            raise Video2AgentError("E_BAD_TIME", f"at cannot be negative ({at_raw})")
+
+        images = _int_arg(args, "images", 2, low=0, high=6)
+        max_images = _int_arg(args, "max_images", 6, low=1, high=6)
+        detail = str(args.get("detail") or "read")
+        if detail not in ("overview", "read", "zoom"):
+            raise Video2AgentError("E_ARGS", f"Invalid detail: {detail}")
+        ocr_tiles = _bool_arg(args, "ocr_tiles", False)
+
+        at_text = str(at_raw).strip() if at_raw is not None else ""
+        list_syntax = at_text.startswith("[") or "," in at_text
+        at_values = cli._parse_at_list(at_text) if at_text else []
+        start_ms = parse_time_ms(str(start_raw)) if start_raw is not None else None
+        end_ms = parse_time_ms(str(end_raw)) if end_raw is not None else None
+
+        if len(at_values) > 1:
+            per = max(0, min(images, max_images // len(at_values)))
+            results = [
+                cli.evidence(
+                    cfg, video_id=vid, at_ms=int(t), start_ms=None, end_ms=None,
+                    evidence_id=None, image_budget=per, detail=detail, ocr_tiles=ocr_tiles,
+                )
+                for t in at_values
+            ]
+            data = cli._merge_evidence_results(results)
+            budget = max_images
+        else:
+            at_ms = at_values[0] if list_syntax and at_values else (parse_time_ms(at_text) if at_text else None)
+            data = cli.evidence(
+                cfg, video_id=vid, at_ms=at_ms, start_ms=start_ms, end_ms=end_ms,
+                evidence_id=str(ev_id) if ev_id else None, image_budget=images,
+                detail=detail, ocr_tiles=ocr_tiles,
+            )
+            budget = images
+
+        clean, blocks = _attach_images(data, budget=budget)
+        _maybe_attach_ocr_setup_hint(cfg, clean)
+        return _tool_ok(clean, blocks)
+
+    def _tool_frames(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        mode = str(args.get("mode") or "frames")
+
+        if mode == "candidates":
+            limit = _int_arg(args, "limit", 8, low=1, high=30)
+            include_images = _bool_arg(args, "include_images", True)
+            data = cli.candidates(
+                cfg, vid,
+                query=str(args["query"]) if args.get("query") is not None else None,
+                limit=limit,
+                images=include_images,
+            )
+            clean, blocks = _attach_images(data, budget=1 if include_images else 0, extra_keys=("sheet",))
+            _maybe_attach_ocr_setup_hint(cfg, clean)
+            return _tool_ok(clean, blocks)
+
+        if mode == "ocr":
+            if args.get("start") is None or args.get("end") is None:
+                raise Video2AgentError("E_ARGS", "mode='ocr' requires both 'start' and 'end'")
+            fps = _int_arg(args, "fps", 2, low=1, high=4)
+            max_frames = _int_arg(args, "count", 15, low=1, high=15)
+            tiles = _bool_arg(args, "tiles", False)
+            data = cli.ocr_window(
+                cfg, vid,
+                start_ms=parse_time_ms(str(args["start"])),
+                end_ms=parse_time_ms(str(args["end"])),
+                fps=fps, tiles=tiles, max_frames=max_frames,
+            )
+            if not data.get("ok", True):
+                return _tool_error(Video2AgentError(
+                    str((data.get("error") or {}).get("code") or "E_OCR_WINDOW"),
+                    str((data.get("error") or {}).get("message") or "OCR window failed"),
+                ))
+            clean = _redact_payload(data)
+            _maybe_attach_ocr_setup_hint(cfg, clean)
+            return _tool_ok(clean)
+
+        if mode != "frames":
+            raise Video2AgentError("E_ARGS", f"Invalid mode: {mode}")
+
+        for edge in ("start", "end"):
+            if args.get(edge) is not None and str(args[edge]).strip().startswith("-"):
+                raise Video2AgentError("E_BAD_TIME", f"{edge} cannot be negative")
+
+        crop = None
+        if args.get("crop"):
+            try:
+                parts = [float(p.strip()) for p in str(args["crop"]).split(",")]
+                if len(parts) != 4:
+                    raise ValueError
+                crop = tuple(max(0.0, min(1.0, v)) for v in parts)
+            except ValueError as exc:
+                raise Video2AgentError("E_ARGS", "crop must be 4 numbers 0-1: x,y,w,h") from exc
+
+        start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
+        end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
+        sheet = _bool_arg(args, "sheet", False)
+        windows = _int_arg(args, "windows", 6, low=2, high=16) if args.get("windows") is not None else None
+        count = _int_arg(args, "count", 1, low=1, high=16)
+        fps = _int_arg(args, "fps", 5, low=1, high=8)
+        scale = _float_arg(args, "scale", 1.0, low=1.0, high=3.0)
+        sampling_mode = str(args.get("sampling_mode") or "uniform")
+        if sampling_mode not in ("uniform", "change"):
+            raise Video2AgentError("E_ARGS", f"Invalid sampling_mode: {sampling_mode}")
+
+        at_list_ms = None
+        at_ms = None
+        if start_ms is None and end_ms is None:
+            raw_at = str(args.get("at") if args.get("at") is not None else "0")
+            if "," in raw_at:
+                pieces = [p.strip() for p in raw_at.split(",") if p.strip()]
+                if not pieces:
+                    raise Video2AgentError("E_BAD_TIME", "at cannot be empty")
+                at_list_ms = [parse_time_ms(p) for p in pieces[:(16 if sheet else 8)]]
+                at_ms = at_list_ms[0]
+            else:
+                at_ms = parse_time_ms(raw_at)
+
+        windowed = start_ms is not None or end_ms is not None
+        max_frames = min(16 if sheet else 15, count) if windowed and count > 1 else (12 if windowed else count)
+        data = cli.frames(
+            cfg, vid,
+            at_ms=at_ms, count=count, crop=crop, scale=scale,
+            start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames,
+            mode=sampling_mode, sheet=sheet, windows=windows, at_list_ms=at_list_ms,
+        )
+        if not data.get("ok", True):
+            err = data.get("error") or {}
+            return _tool_error(Video2AgentError(
+                str(err.get("code") or "E_FRAME"),
+                str(err.get("message") or "Frame extraction failed"),
+                err.get("remedy"),
+            ))
+
+        is_sheet = bool(data.get("sheet"))
+        total_images = len(_collect_image_paths(data, extra_keys=("sheet",)))
+        if is_sheet:
+            budget = 1
+        elif windowed and total_images > MAX_RANGE_UNSHEETED_IMAGES:
+            budget = MAX_RANGE_UNSHEETED_IMAGES
+            data.setdefault("warnings", []).append({
+                "code": "IMAGES_CAPPED",
+                "message": f"区间提取共 {total_images} 帧，已限制本次只附加前 {MAX_RANGE_UNSHEETED_IMAGES} 张；长区间请传 sheet=true 拼成 1 张图查看。",
+                "severity": "info",
+            })
+        else:
+            budget = min(15, max(1, total_images))
+
+        clean, blocks = _attach_images(data, budget=budget, extra_keys=("sheet",))
+        _maybe_attach_ocr_setup_hint(cfg, clean)
+        return _tool_ok(clean, blocks)
+
+    def _tool_perceive(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+        from .perception import MAX_FRAMES, perceive
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
+        end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
+        brief = _bool_arg(args, "brief", False)
+        fps = _int_arg(args, "fps", 12, low=1, high=30) if args.get("fps") is not None else None
+        max_frames = _int_arg(args, "max_frames", MAX_FRAMES, low=10, high=MAX_FRAMES)
+        data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames, brief=brief)
+        return _tool_ok(_redact_payload(data))
+
+    def _tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        url = args.get("url")
+        if url:
+            data = cli.resolve_info(cfg, _require_str(args, "url"))
+            return _tool_ok(_redact_payload(data))
+
+        query = _require_str(args, "query")
+        platform = str(args.get("platform") or "auto")
+        if platform not in ("auto", "youtube", "bilibili", "douyin", "youtube_bilibili", "all"):
+            raise Video2AgentError("E_ARGS", f"Invalid platform: {platform}")
+        sort = str(args.get("sort") or "default").strip().lower()
+        if sort not in ("default", "views", "recent"):
+            raise Video2AgentError("E_ARGS", f"Invalid sort: {sort}")
+        limit = _int_arg(args, "limit", 8, low=1, high=30)
+        uploader = str(args["uploader"]) if args.get("uploader") is not None else None
+        after = str(args["after"]) if args.get("after") is not None else None
+        before = str(args["before"]) if args.get("before") is not None else None
+
+        if platform == "auto":
+            from .discover import discover_auto
+
+            data = discover_auto(query, cfg, limit=limit, covers=False, uploader=uploader, after=after, before=before, sort=sort)
+        elif platform == "youtube_bilibili":
+            from .discover import discover_youtube_bilibili
+            from .ui_settings import read_ui_settings
+
+            prefs = read_ui_settings(cfg)
+            data = discover_youtube_bilibili(
+                query, cfg, limit=limit, covers=False,
+                uploader=uploader, after=after, before=before, sort=sort,
+                include_douyin=bool(prefs.get("douyinSearch")),
+            )
+        elif platform == "youtube":
+            from .discover import discover_youtube
+
+            data = discover_youtube(query, cfg, limit=limit, covers=False, uploader=uploader, after=after, before=before, sort=sort)
+        elif platform == "douyin":
+            from .discover import _sort_candidates
+            from .douyin_search import discover_douyin
+
+            data = discover_douyin(query, cfg, limit=limit, covers=False, uploader=uploader, after=after, before=before)
+            if sort != "default" and data.get("candidates"):
+                data["candidates"] = _sort_candidates(list(data["candidates"]), sort)
+        elif platform == "all":
+            from .discover import discover_all
+
+            data = discover_all(query, cfg, limit=limit, covers=False, uploader=uploader, after=after, before=before, sort=sort)
+        else:
+            from .discover import discover_bilibili
+
+            data = discover_bilibili(query, cfg, limit=limit, covers=False, uploader=uploader, after=after, before=before, sort=sort)
+        return _tool_ok(_redact_payload(_compact_discover_payload(data)))
+
+    def _tool_library(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cfg = self._load_cfg()
+        action = str(args.get("action") or "list")
+        if action == "doctor":
+            res = doctor(cfg)
+            if cli._DEP_ERROR:
+                res["ok"] = False
+                res["required_ok"] = False
+                res.setdefault("checks", []).insert(0, {
+                    "name": "python_deps",
+                    "ok": False,
+                    "detail": f"{type(cli._DEP_ERROR).__name__}: {cli._DEP_ERROR}",
+                    "remedy": 'pip install "video2agent"',
+                    "required": True,
+                })
+            return _tool_ok(_redact_payload(res))
+
+        cli._require_deps()
+        if action == "list":
+            limit = _int_arg(args, "limit", 50, low=1, high=200)
+            return _tool_ok(_redact_payload(cli.list_videos(cfg, limit=limit)))
+        if action == "jobs":
+            with cli.Database(cfg.db_path) as db:
+                rows = [db.reconcile_job(j["id"]) or j for j in db.list_jobs()]
+            return _tool_ok(_redact_payload({"ok": True, "jobs": rows}))
+        if action == "stats":
+            from .visual import ocr_available
+
+            with cli.Database(cfg.db_path) as db:
+                stats = db.stats()
+            return _tool_ok({
+                "ok": True,
+                "db": stats,
+                "ocr_available": ocr_available(),
+            })
+        if action == "models_status":
+            from . import local_models
+
+            return _tool_ok(_redact_payload(local_models.status(cfg)))
+        if action == "cloud_status":
+            from . import cloud
+
+            return _tool_ok(_redact_payload(cloud.status(cfg)))
+        raise Video2AgentError("E_ARGS", f"Unknown library action: {action}")
+
+    def _tool_account(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cli
+
+        cli._require_deps()
+        cfg = self._load_cfg()
+        platform = _require_str(args, "platform")
+        action = _require_str(args, "action")
+
+        if platform == "bilibili":
+            from . import bili_account, bili_auth
+
+            if action == "status":
+                st = bili_auth.login_status(cfg)
+                out: dict[str, Any] = {"ok": True, "platform": "bilibili", **st}
+                if st.get("logged_in"):
+                    try:
+                        out["account"] = bili_account.AccountClient(cfg=cfg).info()
+                    except Exception:
+                        pass
+                else:
+                    out["setup_hint"] = _setup_follow_up(_BILIBILI_SETUP)
+                return _tool_ok(_redact_payload(out))
+            if action == "login_start":
+                info = bili_auth.start_login()
+                data_url = bili_auth.render_qr(info["url"])
+                b64 = str(data_url).split(",", 1)[-1]
+                qr_block = {"type": "image", "data": b64, "mimeType": "image/png"}
+                return _tool_ok({
+                    "ok": True,
+                    "platform": "bilibili",
+                    "key": info["key"],
+                    "instructions": "Ask the user to scan the QR code with the Bilibili mobile app, then call video_account(platform='bilibili', action='login_poll', key=...).",
+                }, [qr_block])
+            if action == "login_poll":
+                key = _require_str(args, "key")
+                res = bili_auth.poll_login(key)
+                out = {"ok": True, "platform": "bilibili", "state": res.get("state")}
+                if res.get("state") == "ok":
+                    saved = bili_auth.save_login(cfg, res.get("cookies") or {})
+                    out.update({"saved": True, "uid": saved.get("uid", "")})
+                elif res.get("state") == "failed":
+                    return _tool_error(Video2AgentError(
+                        "E_BILI_QR",
+                        "QR scan confirmed, but no login session was returned.",
+                        "Retry Bilibili sign-in from the Settings page.",
+                    ))
+                return _tool_ok(out)
+            client = bili_account.AccountClient(cfg=cfg)
+            limit = _int_arg(args, "limit", 20, low=1, high=100)
+            if action == "folders":
+                return _tool_ok(_redact_payload(client.folders()))
+            if action == "favorites":
+                folder = args.get("folder")
+                if folder is None:
+                    raise Video2AgentError("E_ACCOUNT_ARGS", "favorites requires 'folder' (media_id)", "Call action='folders' first.")
+                return _tool_ok(_redact_payload(client.favorites(int(folder), limit=limit)))
+            if action == "history":
+                days = _int_arg(args, "days", 30, low=1, high=365)
+                return _tool_ok(_redact_payload(client.history(days=days, limit=limit)))
+            raise Video2AgentError("E_ACCOUNT_ARGS", f"Unsupported Bilibili MCP action: {action}")
+
+        if platform == "douyin":
+            from . import browser
+            from .douyin_search import login_status
+
+            cookies = cfg.home / "cookies" / "douyin.txt"
+            if action == "status":
+                st = login_status(cfg)
+                out = {"ok": True, "platform": "douyin", "logged_in": st["logged_in"], "reason": st["reason"]}
+                if not st.get("logged_in"):
+                    out["setup_hint"] = _setup_follow_up(_DOUYIN_SETUP)
+                return _tool_ok(out)
+            if action == "login":
+                qr = cfg.home / "cookies" / "douyin_qr.png"
+                status_out = cfg.home / "cookies" / "douyin_login.json"
+                timeout = _float_arg(args, "timeout", 180.0, low=15.0, high=300.0)
+                result = browser.qr_login(cookies, qr, timeout=timeout, headless=False, status_path=status_out)
+                try:
+                    result["account"] = browser.profile("https://www.douyin.com/user/self", cookie_path=cookies)
+                except Video2AgentError:
+                    pass
+                return _tool_ok(_redact_payload(result))
+            if action == "me":
+                return _tool_ok(_redact_payload(browser.profile("https://www.douyin.com/user/self", cookie_path=cookies)))
+            if action == "profile":
+                target = _require_str(args, "url")
+                return _tool_ok(_redact_payload(browser.profile(target, cookie_path=None)))
+            if action == "videos":
+                target = str(args.get("url") or "https://www.douyin.com/user/self")
+                tab = str(args.get("tab") or "works")
+                if tab not in ("works", "likes", "favorites"):
+                    raise Video2AgentError("E_ARGS", f"Invalid Douyin tab: {tab}")
+                limit = _int_arg(args, "limit", 20, low=1, high=100)
+                return _tool_ok(_redact_payload(browser.user_videos(target, tab=tab, limit=limit, cookie_path=cookies)))
+            raise Video2AgentError("E_DOUYIN_ARGS", f"Unsupported Douyin MCP action: {action}")
+
+        raise Video2AgentError("E_ARGS", f"Unknown platform: {platform}")
+
+    def _settings_snapshot(self, cfg: Config) -> dict[str, Any]:
+        from . import cloud, web_ui
+        from .ui_settings import read_ui_settings
+
+        doc = web_ui._safe_doctor(cfg)
+        return {
+            "ok": True,
+            "environment_ok": bool(doc.get("required_ok")),
+            "cloud": cloud.status(cfg),
+            "models": web_ui._safe_models_status(cfg),
+            "ui_settings": read_ui_settings(cfg),
+            "cache": web_ui._safe_cache_state(cfg),
+        }
+
+    def _tool_settings(self, args: dict[str, Any]) -> dict[str, Any]:
+        from . import cloud, local_models, web_ui
+        from .ui_settings import patch_ui_settings
+
+        if "api_key" in args or "key" in args:
+            raise Video2AgentError(
+                "E_SECRET_IN_CHAT",
+                "API keys must not be sent through chat.",
+                "Open Settings to enter your API key privately, using video_settings(action='open_ui') or video2agent ui.",
+            )
+
+        cfg = self._load_cfg()
+        action = str(args.get("action") or "get").strip()
+        if action == "get":
+            return _tool_ok(_redact_payload(self._settings_snapshot(cfg)))
+
+        if action == "open_ui":
+            open_browser = _bool_arg(args, "open_browser", True)
+            lang = str(args["lang"]).strip().lower() if args.get("lang") is not None else None
+            if lang is not None and lang not in ("auto", "en", "zh"):
+                raise Video2AgentError("E_ARGS", f"Invalid lang: {lang}")
+            section = str(args.get("section") or "").strip().lower()
+            if section and section not in _SETTINGS_SECTIONS:
+                raise Video2AgentError("E_ARGS", "Choose a section listed in Settings.")
+            if self._ui_handle is None or not self._ui_handle.is_alive():
+                self._ui_handle = web_ui.start_ui_server(cfg, port=0, open_browser=False)
+            url = self._ui_handle.url
+            if lang is not None:
+                url = f"{self._ui_handle.base_url}/?token={self._ui_handle.token}&lang={lang}"
+            if section:
+                url += f"#{section}"
+            opened = False
+            if open_browser:
+                import webbrowser
+
+                try:
+                    opened = bool(webbrowser.open(url, new=2))
+                except Exception:  # noqa: BLE001
+                    pass
+            return _tool_ok({
+                "ok": True,
+                "url": url,
+                "opened": opened,
+                "message": "Video2Agent Settings is ready. Open the link if your browser did not open automatically.",
+            })
+
+        if action == "set":
+            if args.get("cloud_asr") is not None:
+                cloud.set_asr_enabled(cfg, _bool_arg(args, "cloud_asr"))
+            if args.get("cloud_ocr") is not None:
+                cloud.set_ocr_enabled(cfg, _bool_arg(args, "cloud_ocr"))
+            if args.get("asr_model") is not None:
+                local_models.select(cfg, _require_str(args, "asr_model"))
+            ui_patch: dict[str, Any] = {}
+            if args.get("search_platform") is not None:
+                ui_patch["searchPlatform"] = _require_str(args, "search_platform").lower()
+            if args.get("douyin_search") is not None:
+                ui_patch["douyinSearch"] = _bool_arg(args, "douyin_search")
+            if args.get("cache_expire") is not None:
+                ui_patch["cacheExpire"] = _bool_arg(args, "cache_expire")
+            if args.get("cache_days") is not None:
+                ui_patch["cacheDays"] = _int_arg(args, "cache_days", 7, low=1, high=365)
+            if args.get("cache_limit_enabled") is not None:
+                ui_patch["cacheLimitEnabled"] = _bool_arg(args, "cache_limit_enabled")
+            if args.get("cache_limit_gb") is not None:
+                ui_patch["cacheLimitGb"] = _int_arg(args, "cache_limit_gb", 20, low=1, high=20)
+            if args.get("lang") is not None:
+                ui_patch["language"] = _require_str(args, "lang").lower()
+            if ui_patch:
+                patch_ui_settings(cfg, ui_patch)
+            cfg = self._load_cfg()
+            return _tool_ok(_redact_payload(self._settings_snapshot(cfg)))
+
+        if action == "download_model":
+            model = str(args.get("asr_model") or cfg.get("asr_model") or "small").strip()
+            res = local_models.download(cfg, model)
+            return _tool_ok(_redact_payload(res))
+
+        if action == "uninstall_model":
+            model = str(args.get("asr_model") or cfg.get("asr_model") or "small").strip()
+            res = local_models.uninstall(cfg, model)
+            return _tool_ok(_redact_payload(res))
+
+        if action == "clean_cache":
+            res = web_ui._clean_cache(cfg, dry_run=False)
+            return _tool_ok(_redact_payload(res))
+
+        raise Video2AgentError("E_ARGS", f"Unknown settings action: {action}")
+
+
+class _RpcParamError(ValueError):
+    """Internal marker for JSON-RPC -32602 Invalid params."""
+
+
+def serve(*, home: str | None = None, cookies: str | None = None) -> int:
+    """Run the stdio MCP JSON-RPC loop with strict OS-level stdout isolation."""
+    # Duplicate the real stdout file descriptor for protocol frames, then point fd 1
+    # at fd 2 (stderr) so native extensions and FFmpeg can never
+    # corrupt JSON-RPC messages by writing to stdout.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "wb", buffering=0)
+
+    sys.stdout = sys.stderr
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, logging.StreamHandler):
+            handler.setStream(sys.stderr)
+
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+    server = McpServer(home=home, cookies=cookies, out_stream=proto_out)
+    try:
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
+            response = server.handle_message(stripped)
+            if response is not None:
+                server._emit_response(response)
+    finally:
+        server.close()
+        try:
+            proto_out.close()
+        except OSError:
+            pass
+    return 0

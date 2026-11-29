@@ -13,19 +13,19 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
+from .ffmpeg_tools import require_tool as require_media_tool
 from .util import Video2AgentError, ensure_dir, run, which
 
-try:
-    import cv2  # type: ignore
-except Exception:
-    cv2 = None
 
-
-def _ffmpeg() -> str:
+def _ffmpeg(*, home: Path | None = None, auto_install: bool = False) -> str:
+    if auto_install:
+        return require_media_tool("ffmpeg", home, auto_install=True)
     return os.environ.get("FFMPEG_BIN") or which("ffmpeg") or "ffmpeg"
 
 
-def _ffprobe() -> str:
+def _ffprobe(*, home: Path | None = None, auto_install: bool = False) -> str:
+    if auto_install:
+        return require_media_tool("ffprobe", home, auto_install=True)
     return os.environ.get("FFPROBE_BIN") or which("ffprobe") or "ffprobe"
 
 
@@ -41,12 +41,12 @@ def _fps(value: str | None) -> float | None:
         return None
 
 
-def probe(path: str | Path) -> dict[str, Any]:
+def probe(path: str | Path, *, home: Path | None = None) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
         raise Video2AgentError("E_NOT_FOUND", f"Video not found: {p}", "Check the path.")
     res = run([
-        _ffprobe(), "-v", "error", "-print_format", "json",
+        _ffprobe(home=home, auto_install=True), "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams", str(p),
     ], timeout=60, check=True, error_code="E_PROBE")
     try:
@@ -98,13 +98,13 @@ def probe(path: str | Path) -> dict[str, Any]:
     }
 
 
-def extract_audio(video_path: str | Path, out_path: str | Path, *, audio_index: int = 0) -> Path:
+def extract_audio(video_path: str | Path, out_path: str | Path, *, audio_index: int = 0, home: Path | None = None) -> Path:
     out = Path(out_path)
     ensure_dir(out.parent)
     if out.exists() and out.stat().st_size > 0:
         return out
     res = run([
-        _ffmpeg(), "-y", "-hide_banner", "-loglevel", "error",
+        _ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(video_path), "-map", f"0:a:{audio_index}?",
         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out),
     ], timeout=1200)
@@ -119,6 +119,7 @@ def extract_audio_windows(
     windows: list[tuple[int, int]],
     *,
     audio_index: int = 0,
+    home: Path | None = None,
 ) -> Path:
     """Extract a few short audio windows and concatenate them into one WAV.
 
@@ -131,7 +132,7 @@ def extract_audio_windows(
     use = [(max(0, int(s)), max(1, int(d))) for s, d in windows][:3]
     if not use:
         raise Video2AgentError("E_AUDIO_SAMPLE", "No audio window was requested.", "Pass at least one window.")
-    cmd = [_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error"]
+    cmd = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error"]
     for start_ms, dur_ms in use:
         cmd += ["-ss", f"{start_ms / 1000:.3f}", "-t", f"{dur_ms / 1000:.3f}", "-i", str(video_path)]
     if len(use) == 1:
@@ -150,17 +151,19 @@ def extract_audio_windows(
 
 
 def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
-                  *, width: int | None = 1280, fmt: str = "jpg", exact: bool = True) -> Path:
+                  *, width: int | None = 1280, fmt: str = "jpg", exact: bool = True, home: Path | None = None) -> Path:
+    if not Path(video_path).is_file():
+        raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_path}", "Check the path.")
     out = Path(out_path)
     ensure_dir(out.parent)
     at_s = max(0.0, at_ms / 1000.0)
     if exact and at_s > 2.0:
         start = at_s - 2.0
         offset = 2.0
-        cmd = [_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-i", str(video_path),
+        cmd = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-i", str(video_path),
                "-ss", f"{offset:.3f}"]
     else:
-        cmd = [_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at_s:.3f}", "-i", str(video_path)]
+        cmd = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at_s:.3f}", "-i", str(video_path)]
     if width and width > 0:
         cmd += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]
     cmd += ["-frames:v", "1", "-an"]
@@ -170,7 +173,7 @@ def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
     res = run(cmd, timeout=120)
     if not res.ok or not out.exists():
         # Fallback: fast seek at target.
-        cmd2 = [_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at_s:.3f}", "-i", str(video_path), "-frames:v", "1", "-an"]
+        cmd2 = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at_s:.3f}", "-i", str(video_path), "-frames:v", "1", "-an"]
         if width and width > 0:
             cmd2 += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]
         cmd2 += [str(out)]
@@ -182,7 +185,7 @@ def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
 
 def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: str | Path,
                          *, width: int | None = 1280, fmt: str = "jpg",
-                         prefix: str = "batch") -> dict[int, Path]:
+                         prefix: str = "batch", home: Path | None = None) -> dict[int, Path]:
     """Extract several frames in one ffmpeg process, exactly like `extract_frame`.
 
     Nearby frames can share a decoder after one seek. Each output still
@@ -196,7 +199,7 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
     for old in out_root.glob(f"{prefix}_{times[0]}_*.{fmt}"):
         old.unlink(missing_ok=True)
     files = [out_root / f"{prefix}_{times[0]}_{i:04d}.{fmt}" for i in range(1, len(times) + 1)]
-    base = [_ffmpeg(), "-y", "-hide_banner", "-loglevel", "error"]
+    base = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error"]
     modes = (True, False) if 0 <= times[0] and times[-1] - times[0] <= 2500 else (False,)
     for shared in modes:
         seeks = [max(0, t - 2000) for t in (times[:1] if shared else times)]
@@ -220,10 +223,10 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
     return {}
 
 
-def scene_times(video_path: str | Path, threshold: float = 0.05) -> list[float]:
+def scene_times(video_path: str | Path, threshold: float = 0.05, *, home: Path | None = None) -> list[float]:
     expr = f"select=gt(scene\\,{threshold}),showinfo"
     res = run([
-        _ffmpeg(), "-hide_banner", "-i", str(video_path), "-filter:v", expr,
+        _ffmpeg(home=home, auto_install=True), "-hide_banner", "-i", str(video_path), "-filter:v", expr,
         "-an", "-sn", "-f", "null", "-",
     ], timeout=1800)
     text = (res.stderr or "") + "\n" + (res.stdout or "")
@@ -238,7 +241,16 @@ def scene_times(video_path: str | Path, threshold: float = 0.05) -> list[float]:
     return sorted(set(round(t, 3) for t in times))
 
 
-def speech_profile(path: str | Path, *, max_gaps: int = 4, min_gap_ms: int = 2000) -> dict[str, Any] | None:
+def vad_capability() -> str:
+    """Identify whether Silero VAD is available for the audio profile."""
+    try:
+        from faster_whisper import vad
+    except Exception:
+        return "none"
+    return "silero" if hasattr(vad, "get_speech_timestamps") and hasattr(vad, "VadOptions") else "none"
+
+
+def speech_profile(path: str | Path, *, max_gaps: int = 4, min_gap_ms: int = 2000, home: Path | None = None) -> dict[str, Any] | None:
     """Speech / no-speech intervals from Silero VAD, no new dependency.
 
     faster-whisper already ships the Silero ONNX model (1.25 MB) and onnxruntime
@@ -255,7 +267,7 @@ def speech_profile(path: str | Path, *, max_gaps: int = 4, min_gap_ms: int = 200
         return None
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            wav = extract_audio(p, Path(tmp) / "audio.wav")
+            wav = extract_audio(p, Path(tmp) / "audio.wav", home=home)
             with wave.open(str(wav), "rb") as wf:
                 rate = wf.getframerate() or 16000
                 raw = wf.readframes(wf.getnframes())
@@ -293,7 +305,7 @@ def speech_profile(path: str | Path, *, max_gaps: int = 4, min_gap_ms: int = 200
 
 
 def audio_profile(path: str | Path, *, silence_db: float = -30.0, min_silence_s: float = 0.8,
-                  max_gaps: int = 4) -> dict[str, Any]:
+                  max_gaps: int = 4, home: Path | None = None) -> dict[str, Any]:
     """Compact audio hints for digest: loudness, speech ratio, no-speech gaps.
 
     Loudness and volume-based silence come from one ffmpeg pass; speech/no-speech
@@ -319,15 +331,17 @@ def audio_profile(path: str | Path, *, silence_db: float = -30.0, min_silence_s:
     if not p.exists():
         return body
     try:
-        info = probe(p)
-    except Video2AgentError:
+        info = probe(p, home=home)
+    except Video2AgentError as exc:
+        if exc.code == "E_FFMPEG":
+            raise
         return body
     duration_ms = int(info.get("duration_ms") or 0)
     if not info.get("has_audio"):
         return body
     body["has_audio"] = True
     res = run([
-        _ffmpeg(), "-hide_banner", "-nostdin", "-v", "info", "-i", str(p),
+        _ffmpeg(home=home, auto_install=True), "-hide_banner", "-nostdin", "-v", "info", "-i", str(p),
         # The null muxer selects video too unless it is disabled. A digest only
         # needs the audio stream for these filters.
         "-vn", "-sn", "-dn",
@@ -353,7 +367,7 @@ def audio_profile(path: str | Path, *, silence_db: float = -30.0, min_silence_s:
     if duration_ms:
         # Scanned and found nothing: 0.0, not null. null means "not measured".
         body["silence_ratio"] = round(min(1.0, sum(e - s for s, e in silences) / duration_ms), 3)
-    speech = speech_profile(p, max_gaps=max_gaps)
+    speech = speech_profile(p, max_gaps=max_gaps, home=home)
     if speech is not None:
         body.update({
             "speech_ratio": speech["speech_ratio"],
@@ -368,11 +382,11 @@ def audio_profile(path: str | Path, *, silence_db: float = -30.0, min_silence_s:
     return body
 
 
-def extract_embedded_subtitle(video_path: str | Path, out_path: str | Path, stream_index: int = 0) -> Path | None:
+def extract_embedded_subtitle(video_path: str | Path, out_path: str | Path, stream_index: int = 0, *, home: Path | None = None) -> Path | None:
     out = Path(out_path)
     ensure_dir(out.parent)
     res = run([
-        _ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
+        _ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_path),
         "-map", f"0:s:{stream_index}", "-c:s", "webvtt", str(out),
     ], timeout=120)
     if res.ok and out.exists() and out.stat().st_size > 0:
@@ -441,34 +455,83 @@ def contact_sheet(paths: list[str | Path], out_path: str | Path, *, cols: int = 
     return out
 
 
+def _canny(gray: np.ndarray, low: int, high: int) -> np.ndarray:
+    """Return one-pixel edges using Sobel L1 magnitude and 8-connected hysteresis."""
+    padded = np.pad(gray.astype(np.int32), 1, mode="edge")
+    tl, top, tr = padded[:-2, :-2], padded[:-2, 1:-1], padded[:-2, 2:]
+    left, right = padded[1:-1, :-2], padded[1:-1, 2:]
+    bl, bottom, br = padded[2:, :-2], padded[2:, 1:-1], padded[2:, 2:]
+    gx = tr + 2 * right + br - tl - 2 * left - bl
+    gy = bl + 2 * bottom + br - tl - 2 * top - tr
+    ax, ay = np.abs(gx), np.abs(gy)
+    mag = ax + ay
+    horizontal = (ay << 15) < ax * 13573  # tan(22.5 degrees) in fixed point
+    vertical = (ay << 15) > ax * (13573 + 65536)
+    diagonal = ~(horizontal | vertical)
+    same_sign = (gx ^ gy) >= 0
+    m = np.pad(mag, 1)
+    peaks = (horizontal & (mag > m[1:-1, :-2]) & (mag >= m[1:-1, 2:]))
+    peaks |= vertical & (mag > m[:-2, 1:-1]) & (mag >= m[2:, 1:-1])
+    peaks |= diagonal & same_sign & (mag > m[:-2, :-2]) & (mag > m[2:, 2:])
+    peaks |= diagonal & ~same_sign & (mag > m[:-2, 2:]) & (mag > m[2:, :-2])
+    eligible = peaks & (mag > low)
+    weak = eligible & (mag <= high)
+    strong = eligible & (mag > high)
+    if not weak.any() or not strong.any():
+        return strong
+    remaining = np.pad(weak, 1)
+    edges = np.pad(strong, 1)
+    # Seed only strong pixels next to a weak edge.
+    neighbors = np.lib.stride_tricks.sliding_window_view(remaining, (3, 3)).any(axis=(-2, -1))
+    frontier = [(y + 1, x + 1) for y, x in zip(*np.nonzero(strong & neighbors))]
+    while frontier:
+        y, x = frontier.pop()
+        region = remaining[y - 1:y + 2, x - 1:x + 2]
+        rows, cols = np.nonzero(region)
+        region[rows, cols] = False
+        edges[y + rows - 1, x + cols - 1] = True
+        frontier.extend(zip(y + rows - 1, x + cols - 1))
+    return edges[1:-1, 1:-1]
+
+
 def _edge_density(gray: np.ndarray) -> float:
-    if cv2 is not None:
-        edges = cv2.Canny(gray, 80, 160)
-        return float(np.count_nonzero(edges) / edges.size)
-    gy, gx = np.gradient(gray.astype(np.float32))
-    mag = np.abs(gx) + np.abs(gy)
-    return float(np.count_nonzero(mag > 32) / mag.size)
+    return float(_canny(gray, 80, 160).mean())
 
 
 def _line_score(gray: np.ndarray) -> float:
-    if cv2 is None:
+    """Score long supported segments in a bounded, deterministic Hough search."""
+    height, width = gray.shape
+    y, x = np.nonzero(_canny(gray, 60, 160))
+    threshold = 60
+    if x.size < threshold:
         return 0.0
-    edges = cv2.Canny(gray, 60, 160)
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=60, minLineLength=max(40, gray.shape[1] // 8), maxLineGap=8)
-    if lines is None:
-        return 0.0
-    long = 0
-    for line in lines[:200]:
-        # OpenCV 4.x returns (N, 1, 4) and 5.x returns (N, 4); flatten before
-        # unpacking so a fresh install (which gets opencv 5) does not crash the
-        # whole ingest on the first frame.
-        pts = np.asarray(line, dtype=np.float64).reshape(-1)
-        if pts.size < 4:
+    radius = math.ceil(math.hypot(width, height))
+    angles = np.deg2rad(np.arange(180))
+    cos, sin = np.cos(angles), np.sin(angles)
+    bins = np.rint(cos[:, None] * x + sin[:, None] * y).astype(np.int32) + radius
+    votes = np.array([np.bincount(row, minlength=2 * radius + 1) for row in bins])
+    angle_ids, distances = np.nonzero(votes >= threshold)
+    order = np.argsort(-votes[angle_ids, distances], kind="stable")[:240]
+    active = np.ones(x.size, dtype=bool)
+    minimum = max(40, width // 8)
+    count = 0
+    for angle, distance in zip(angle_ids[order], distances[order]):
+        # One rounded rho bin supplies the votes. Use the dominant axis to
+        # follow the segment in pixel steps and bridge gaps of up to 8 pixels.
+        points = np.flatnonzero(active & (bins[angle] == distance))
+        if points.size < threshold:
             continue
-        x1, y1, x2, y2 = pts[:4]
-        if abs(x2 - x1) > gray.shape[1] * 0.35 or abs(y2 - y1) > gray.shape[0] * 0.35:
-            long += 1
-    return min(1.0, long / 40.0)
+        axis = x if abs(sin[angle]) >= abs(cos[angle]) else y
+        points = points[np.argsort(axis[points], kind="stable")]
+        for span in np.split(points, np.flatnonzero(np.diff(axis[points]) > 9) + 1):
+            dx, dy = np.ptp(x[span]), np.ptp(y[span])
+            coverage = np.unique(axis[span]).size / (axis[span[-1]] - axis[span[0]] + 1)
+            if coverage >= 0.60 and max(dx, dy) >= minimum and (dx > width * 0.35 or dy > height * 0.35):
+                count += 1
+                active[span] = False
+                if count == 40:
+                    return 1.0
+    return count / 40.0
 
 
 def _sharpness(gray: np.ndarray) -> float:
@@ -479,13 +542,10 @@ def _sharpness(gray: np.ndarray) -> float:
     exponential saturates just as monotonically but keeps ordering: p50 -> 0.52,
     p90 -> 0.88 on the same 120 frames.
     """
-    if cv2 is not None:
-        lap = cv2.Laplacian(gray, cv2.CV_64F)
-        var = float(np.var(lap))
-        return float(1.0 - math.exp(-var / 1500.0))
-    gy, gx = np.gradient(gray.astype(np.float32))
-    var = float(np.var(gx) + np.var(gy))
-    return float(1.0 - math.exp(-var / 200.0))
+    gray = gray.astype(np.float64)
+    pixels = np.pad(gray, 1, mode="reflect")
+    lap = pixels[:-2, 1:-1] + pixels[2:, 1:-1] + pixels[1:-1, :-2] + pixels[1:-1, 2:] - 4 * gray
+    return 1.0 - math.exp(-float(lap.var()) / 1500.0)
 
 
 def _phash(gray: np.ndarray) -> str:

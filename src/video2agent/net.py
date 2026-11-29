@@ -28,6 +28,15 @@ _BLOCKED_IPS = {
 # is not evidence of a private-network target. Treating it as private broke every
 # remote ingest for the (very common) TUN + fake-ip setup.
 _PROXY_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_PROXY_FAKE_IP_NETS = (
+    _PROXY_FAKE_IP_NET,
+    ipaddress.ip_network("fc00::/18"),  # Clash / mihomo default IPv6 fake-ip-range6 (disjoint from fd00::/8 ULA & IMDS)
+    ipaddress.ip_network("2001::/32"),  # Teredo / IPv6 proxy DNS sentinel (e.g. 2001::1)
+)
+
+
+def _is_proxy_fake_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(ip.version == net.version and ip in net for net in _PROXY_FAKE_IP_NETS)
 
 
 def _iter_ips(host: str):
@@ -73,7 +82,7 @@ def assert_public_url(url: str, *, allow_private: bool = False) -> None:
             raise Video2AgentError("E_PRIVATE_URL", f"Blocked link-local address: {ip_text}", "Use a public video URL.")
         if ip.is_global:
             continue
-        if ip in _PROXY_FAKE_IP_NET:
+        if _is_proxy_fake_ip(ip):
             # TUN fake-ip: the request leaves through the proxy, which resolves
             # the name remotely. Not a private-network access.
             continue

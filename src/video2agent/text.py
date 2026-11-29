@@ -80,6 +80,8 @@ def parse_subtitle_text(text: str, source: str = "caption") -> list[dict[str, An
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n\s*\n", text)
     out: list[dict[str, Any]] = []
+    prev_lines: list[str] = []
+    prev_end_ms = -1
     for block in blocks:
         lines = [ln.strip("\ufeff").strip() for ln in block.splitlines() if ln.strip()]
         if not lines:
@@ -101,12 +103,33 @@ def parse_subtitle_text(text: str, source: str = "caption") -> list[dict[str, An
             end = _parse_ts(m.group(2))
         except Exception:
             continue
-        body = " ".join(lines[idx + 1:])
-        body = normalize_text(body)
-        if not body:
+        raw_cue_lines = [normalize_text(ln) for ln in lines[idx + 1:]]
+        cue_lines = [ln for ln in raw_cue_lines if ln]
+        if not cue_lines:
             continue
         if end <= start:
             end = start + 1000
+        # YouTube auto-captions emit rolling two-line cues where each new cue
+        # repeats the trailing line of the previous cue (plus 10ms transition cues).
+        if prev_lines and start <= prev_end_ms + 150:
+            trimmed = list(cue_lines)
+            for overlap in range(min(len(prev_lines), len(trimmed)), 0, -1):
+                if trimmed[:overlap] == prev_lines[-overlap:]:
+                    trimmed = trimmed[overlap:]
+                    break
+            if not trimmed:
+                prev_end_ms = max(prev_end_ms, end)
+                continue
+            body = normalize_text(" ".join(trimmed))
+        else:
+            body = normalize_text(" ".join(cue_lines))
+        if not body:
+            continue
+        if out and start <= prev_end_ms + 150 and body == out[-1]["text"]:
+            prev_end_ms = max(prev_end_ms, end)
+            continue
+        prev_lines = cue_lines
+        prev_end_ms = max(prev_end_ms, end)
         out.append({"start_ms": start, "end_ms": end, "text": body, "source": source, "confidence": None})
     return out
 
@@ -520,11 +543,10 @@ def whisper_cache_dir(model_size: str) -> Path:
     raw = Path(str(model_size)).expanduser()
     if raw.is_dir():
         return raw
-    base = os.environ.get("HF_HOME")
-    if base:
-        hub = Path(base) / "hub"
-    else:
-        hub = Path.home() / ".cache" / "huggingface" / "hub"
+    cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    hf_home = Path(os.environ.get("HF_HOME") or cache_home / "huggingface").expanduser()
+    hub = Path(cache).expanduser() if cache else hf_home / "hub"
     repo = _MODEL_REPOS.get(str(model_size))
     if not repo:
         repo = str(model_size) if "/" in str(model_size) else f"Systran/faster-whisper-{model_size}"
@@ -540,8 +562,8 @@ def whisper_cache_state(model_size: str) -> dict[str, Any]:
     """
     path = whisper_cache_dir(model_size)
     total = 0
-    has_weights = False
-    has_config = False
+    weights: set[Path] = set()
+    configs: set[Path] = set()
     if path.is_dir():
         for item in path.rglob("*"):
             try:
@@ -550,14 +572,14 @@ def whisper_cache_state(model_size: str) -> dict[str, Any]:
                 size = item.stat().st_size
                 total += size
                 if item.name == "model.bin" and size > 1024 * 1024:
-                    has_weights = True
-                if item.name == "config.json":
-                    has_config = True
+                    weights.add(item.parent)
+                if item.name == "config.json" and size:
+                    configs.add(item.parent)
             except OSError:
                 continue
     return {
         "model": model_size,
-        "cached": bool(has_weights and has_config),
+        "cached": bool(weights & configs),
         "path": str(path),
         "bytes": total,
     }
@@ -575,11 +597,12 @@ def transcribe_with_faster_whisper(
     cpu_threads: int = 0,
     progress: Callable[[int], None] | None = None,
     stage: Callable[[str], None] | None = None,
+    local_files_only: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     try:
         from faster_whisper import WhisperModel
     except Exception as e:
-        raise Video2AgentError("E_ASR_MISSING", "faster-whisper is not installed.", "pip install faster-whisper") from e
+        raise Video2AgentError("E_ASR_MISSING", "Local speech recognition is not enabled.", "Open Settings with video2agent ui to enable it.") from e
     # The first run downloads ~500MB of weights with no output at all; announce it
     # so the job card does not sit on one frozen percentage for a minute. While it
     # downloads, a watcher reports the bytes landed so far — "still downloading"
@@ -604,14 +627,16 @@ def transcribe_with_faster_whisper(
         stage(f"加载语音模型 {model_size}")
     try:
         try:
-            model = WhisperModel(model_size, device=device, compute_type=compute_type,
-                                 cpu_threads=cpu_threads)
+            model = WhisperModel(os.path.expanduser(model_size), device=device, compute_type=compute_type,
+                                 cpu_threads=cpu_threads, local_files_only=local_files_only)
         except Exception as first_error:  # noqa: BLE001
+            if local_files_only:
+                raise
             # faster-whisper asks Hugging Face for the latest revision even when
             # the weights are already cached, so a network outage killed ASR on a
             # machine that had the model on disk. Retry from the local cache.
             try:
-                model = WhisperModel(model_size, device=device, compute_type=compute_type,
+                model = WhisperModel(os.path.expanduser(model_size), device=device, compute_type=compute_type,
                                      cpu_threads=cpu_threads, local_files_only=True)
             except Exception:
                 raise first_error
@@ -624,7 +649,7 @@ def transcribe_with_faster_whisper(
             condition_on_previous_text=False,
         )
     except Exception as e:
-        raise Video2AgentError("E_ASR", f"ASR failed: {e}", "Try a smaller model or check the audio track.") from e
+        raise Video2AgentError("E_ASR", "Local speech recognition failed.", "Open Settings with video2agent ui to try a smaller model, or check the audio track.") from e
     finally:
         # The watcher must not keep writing stages for a model that is no longer
         # loading, whether the load succeeded or failed.

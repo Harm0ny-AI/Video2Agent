@@ -1,17 +1,17 @@
 {
   "name": "dsh-video2agent",
-  "version": "0.3.9",
+  "version": "0.4.0",
   "private": false,
-  "description": "Want your agent to search & understand videos? Choose Video2Agent! One-click install turns online & local videos into an agent source (Video-MME 87.8%). Local-first; optional login/cloud.",
+  "description": "Search and analyze YouTube, Bilibili, Douyin, and local videos with timecoded evidence.",
   "type": "module",
   "main": "index.js",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Harm0ny-AI/DSH-Video2Agent.git"
+    "url": "git+https://github.com/Harm0ny-AI/Video2Agent.git"
   },
-  "homepage": "https://github.com/Harm0ny-AI/DSH-Video2Agent#readme",
+  "homepage": "https://github.com/Harm0ny-AI/Video2Agent#readme",
   "bugs": {
-    "url": "https://github.com/Harm0ny-AI/DSH-Video2Agent/issues"
+    "url": "https://github.com/Harm0ny-AI/Video2Agent/issues"
   },
   "exports": {
     ".": "./index.js",
@@ -42,7 +42,7 @@
     "screenshots.json",
     "assets/"
   ],
-  "keywords": ["dsh", "deepseek", "video", "bilibili", "douyin", "favorites", "video-qa", "video-search", "timestamp", "asr", "ocr", "local-first"],
+  "keywords": ["dsh", "deepseek", "video", "youtube", "bilibili", "douyin", "mcp", "favorites", "video-qa", "video-search", "timestamp", "asr", "ocr", "local-first"],
   "license": "Apache-2.0",
   "engines": { "node": ">=22" },
   "peerDependencies": {

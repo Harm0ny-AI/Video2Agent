@@ -13,16 +13,16 @@ limits in coverage, because "static at 160x90 / 10 fps" is not "nothing moved".
 from __future__ import annotations
 
 import math
-import os
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Iterator
 
 import numpy as np
 
-from .db import Database
-from .util import Video2AgentError, install_hint, no_window_kwargs, not_ready_error
+from .db import Database, media_state
+from .ffmpeg_tools import require_tool as require_media_tool
+from .ffmpeg_tools import resolve_tool
+from .util import Video2AgentError, no_window_kwargs, not_ready_error
 
 DECODE_W, DECODE_H = 160, 90
 ROWS, COLS = 5, 8
@@ -56,33 +56,12 @@ SHOT_MERGE_MIN_MS = 1
 LONG_FULL_MAX_MS = 10 * 60 * 1000   # beyond this a whole-video scan is slow and coarse
 
 
-def _tool_path(name: str) -> str | None:
-    """ffmpeg/ffprobe resolution that also accepts FFMPEG_BIN/FFPROBE_BIN.
-
-    The plugin can install FFmpeg and hand it to the CLI through those variables
-    (it may not be on the app's PATH), so a which()-only lookup made every media
-    path work while perception silently lost its capture-quality data.
-    """
-    env_key = "FFMPEG_BIN" if name == "ffmpeg" else "FFPROBE_BIN"
-    override = os.environ.get(env_key)
-    if override:
-        return override if Path(override).is_file() else None
-    return shutil.which(name)
+def _tool_path(name: str, home: Path | None = None) -> str | None:
+    return resolve_tool(name, home)
 
 
-def _require_tool(name: str) -> str:
-    env_key = "FFMPEG_BIN" if name == "ffmpeg" else "FFPROBE_BIN"
-    override = os.environ.get(env_key)
-    if override and not Path(override).is_file():
-        raise Video2AgentError("E_FFMPEG", f"{env_key} 指向不存在的文件：{override}", install_hint(name))
-    found = _tool_path(name)
-    if not found:
-        raise Video2AgentError(
-            "E_FFMPEG",
-            f"{name} 未安装或不在 PATH 上（视频探测/抽帧需要它）。",
-            install_hint(name),
-        )
-    return found
+def _require_tool(name: str, home: Path | None = None) -> str:
+    return require_media_tool(name, home, auto_install=True)
 
 
 def _read_exact(stream: Any, size: int) -> bytes:
@@ -99,8 +78,8 @@ def _read_exact(stream: Any, size: int) -> bytes:
 
 
 def _decode_frames(path: str, fps: int, start_s: float, dur_s: float,
-                   max_frames: int) -> Iterator[np.ndarray]:
-    ff = _require_tool("ffmpeg")
+                   max_frames: int, *, home: Path | None = None) -> Iterator[np.ndarray]:
+    ff = _require_tool("ffmpeg", home)
     frame_bytes = DECODE_W * DECODE_H * 3
     cmd = [
         ff, "-v", "error",
@@ -326,8 +305,8 @@ def _media_duration(path: str) -> int:
         return 0
 
 
-def _pts_stats(path: str) -> dict[str, Any] | None:
-    ff = _tool_path("ffprobe")
+def _pts_stats(path: str, *, home: Path | None = None) -> dict[str, Any] | None:
+    ff = _tool_path("ffprobe", home)
     if not ff:
         return None
     # packet timestamps, not frame timestamps: ffprobe decodes every frame for
@@ -358,10 +337,8 @@ def _pts_stats(path: str) -> dict[str, Any] | None:
         "gaps": int((deltas > 2 * med).sum()),
     }
 
-def _probe(path: str) -> dict[str, Any]:
-    ff = _tool_path("ffprobe")
-    if not ff:
-        return {}
+def _probe(path: str, *, home: Path | None = None) -> dict[str, Any]:
+    ff = _require_tool("ffprobe", home)
     import json as _json
     out = subprocess.run(
         [ff, "-v", "error", "-select_streams", "v:0",
@@ -498,8 +475,8 @@ def _require_window(duration_ms: int, explicit: bool) -> None:
 def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
                     fps: int | None = None,
                     max_frames: int = MAX_FRAMES,
-                    brief: bool = False) -> dict[str, Any]:
-    probe = _probe(path)
+                    brief: bool = False, home: Path | None = None) -> dict[str, Any]:
+    probe = _probe(path, home=home)
     duration_ms = int(end_ms or probe.get("duration_ms") or 0) - int(start_ms or 0)
     if duration_ms <= 0:
         raise Video2AgentError(
@@ -528,7 +505,7 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
     frames = 0
     capped = False
     ch, cw = DECODE_H // ROWS, DECODE_W // COLS
-    for frame in _decode_frames(path, fps, start_ms / 1000.0, duration_ms / 1000.0, max_frames):
+    for frame in _decode_frames(path, fps, start_ms / 1000.0, duration_ms / 1000.0, max_frames, home=home):
         rgb = frame.astype(np.float32)
         luma = rgb.mean(axis=2)
         luma_mean.append(float(luma.mean()))
@@ -639,7 +616,7 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
         "rhythm": {"shots": len(shots),
                    "median_shot_ms": int(np.median([s["end_ms"] - s["start_ms"] for s in shots])) if shots else 0,
                    "loop": loop},
-        "capture": {"pts": _pts_stats(path), "dup_pairs": dup_pairs,
+        "capture": {"pts": _pts_stats(path, home=home), "dup_pairs": dup_pairs,
                     "frozen_runs": dup_runs,
                     "flicker": _flicker(np.asarray(luma_mean, dtype=np.float32), fps,
                                         raw_arr, g_arr)},
@@ -676,6 +653,10 @@ def perceive(cfg: Any, video_id: str, *, start_ms: int | None = None,
     status = str(video.get("status") or "")
     if status != "ready":
         raise not_ready_error(video_id, status, action="分析")
+    if media_state(video) == "deferred":
+        from .pipeline import ensure_media_ready
+
+        video = ensure_media_ready(cfg, video_id)
     duration = int(video.get("duration_ms") or 0)
     _require_window(duration, explicit=start_ms is not None or end_ms is not None)
     start = max(0, int(start_ms or 0))
@@ -688,7 +669,7 @@ def perceive(cfg: Any, video_id: str, *, start_ms: int | None = None,
         )
     source = str(video.get("source_path") or "")
     payload = _perceive_media(source, start_ms=start, end_ms=end, fps=fps,
-                              max_frames=max_frames, brief=brief)
+                              max_frames=max_frames, brief=brief, home=cfg.home)
     payload["video_id"] = video_id
     payload["media"]["w"] = int(video.get("width") or payload["media"]["w"])
     payload["media"]["h"] = int(video.get("height") or payload["media"]["h"])

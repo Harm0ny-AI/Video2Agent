@@ -12,7 +12,7 @@ description: >-
   confirmation).
 ---
 
-# DSH-Video2Agent
+# Video2Agent
 
 Answer from the video: transcript, on-screen text, structure, exact frames. The
 model does the reasoning; this tool finds the moment when the answer depends on
@@ -34,7 +34,7 @@ Call `video2agent` as a top-level tool; never shell out to the CLI. Use `run_cod
 
 | command | returns | use when |
 |---|---|---|
-| `find` | Bilibili candidates (Douyin opt-in) | find a video; Douyin with `scope:"douyin"` or the setting; library search; `url` resolves one link |
+| `find` | Candidates (`auto` EN→YouTube / ZH→Bilibili; Douyin opt-in) | search YT/Bilibili, Douyin w/ `scope:"douyin"` or setting, library, or `url` |
 | `ingest` | job id(s) | index a path/URL; `video_ids` starts the selected shortlist; `job_id` polls; `campaign_id` advances a campaign |
 | `outline` | one-call index: transcript/OCR lines, keyframes, cuts, coverage (`detail:"digest"`), metadata (`overview`), visual map | first look at a video |
 | `read` | compact timestamped transcript, or a 2-10 video comparison | text answer or comparison |
@@ -47,7 +47,7 @@ Call `video2agent` as a top-level tool; never shell out to the CLI. Use `run_cod
 
 ### 1. Find
 
-`find` with `query` (Bilibili default; `scope:"douyin"` when asked, don't web-search on login challenges). Filter by uploader/date. Pass only recommended ids in `default_selected` (+ `primary`, `video_ids` shortlist; over `processLimit` → `campaign:true`). For a URL, resolve with `find(url)` before `ingest`.
+`find` with `query` (`auto`: ZH→Bilibili, EN→YouTube w/ Bilibili fallback; pass `scope` `"youtube"`/`"bilibili"`/`"youtube_bilibili"`/`"douyin"`/`"all"` as needed; don't web-search on login challenges). Filter by uploader/date. Pass only recommended ids in `default_selected` (+ `primary`, `video_ids`; over `processLimit` → `campaign:true`). Resolve a `url` before `ingest`.
 
 ### 2. Ingest
 

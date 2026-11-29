@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import requests
 
 from .config import Config
+from .ffmpeg_tools import require_tool as require_media_tool
 from .util import Video2AgentError, run
 
 PROVIDER = "siliconflow"
@@ -446,6 +447,11 @@ def ocr_enabled(cfg: Config) -> bool:
     return bool(_read_config(cfg).get("ocr_enabled"))
 
 
+def ocr_ready(cfg: Config) -> bool:
+    """Whether the user has connected and enabled cloud OCR."""
+    return configured(cfg) and ocr_enabled(cfg)
+
+
 def set_ocr_enabled(cfg: Config, enabled: bool) -> dict[str, Any]:
     data = _write_config(cfg, {"ocr_enabled": bool(enabled)})
     return {"ok": True, "ocr_enabled": data["ocr_enabled"]}
@@ -453,6 +459,11 @@ def set_ocr_enabled(cfg: Config, enabled: bool) -> dict[str, Any]:
 
 def asr_enabled(cfg: Config) -> bool:
     return bool(_read_config(cfg).get("asr_enabled", True))
+
+
+def asr_ready(cfg: Config) -> bool:
+    """Whether the user has connected and enabled cloud speech recognition."""
+    return configured(cfg) and asr_enabled(cfg)
 
 
 def set_asr_enabled(cfg: Config, enabled: bool) -> dict[str, Any]:
@@ -498,24 +509,21 @@ def status(cfg: Config) -> dict[str, Any]:
 
 def _cloud_error(response: requests.Response, what: str) -> Video2AgentError:
     code = None
-    message = ""
     try:
-        payload = response.json()
-        code = payload.get("code")
-        message = str(payload.get("message") or "")
+        code = response.json().get("code")
     except Exception:
-        message = response.text[:300]
+        pass
     if response.status_code == 402 or code == 30001:
         return Video2AgentError(
             "E_CLOUD_BALANCE",
             "云端服务商返回余额不足。",
-            "在服务商控制台领取额度/代金券，或换一个可用的 Key。",
+            "请检查服务商账户额度，或打开设置页（video2agent ui）更新 API Key。",
         )
     if response.status_code == 401 or code in (401, 10001):
-        return Video2AgentError("E_CLOUD_AUTH", "服务商 API Key 无效或已失效。", "在设置页重新保存 Key。")
+        return Video2AgentError("E_CLOUD_AUTH", "服务商 API Key 无效或已失效。", "请打开设置页（video2agent ui）更新 API Key。")
     if response.status_code == 429:
         return Video2AgentError("E_CLOUD_RATE", "服务商限流。", "稍后再试；不要连续重试付费请求。")
-    return Video2AgentError("E_CLOUD_API", f"{what}失败：{message or response.status_code}", "检查服务商控制台和网络。")
+    return Video2AgentError("E_CLOUD_API", f"{what}失败，服务商未能完成请求。", "请在设置页（video2agent ui）检查云端连接和模型。")
 
 
 def _headers(key: str) -> dict[str, str]:
@@ -525,7 +533,7 @@ def _headers(key: str) -> dict[str, str]:
 def test(cfg: Config) -> dict[str, Any]:
     key = load_key(cfg)
     if not key:
-        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "还没有配置云端 API Key。", "在设置页粘贴 Key。")
+        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
     data = _read_config(cfg)
     if data.get("corrupt"):
         raise Video2AgentError(
@@ -549,19 +557,17 @@ def test(cfg: Config) -> dict[str, Any]:
     }
 
 
-def _ffmpeg() -> str:
-    return os.environ.get("FFMPEG_BIN") or "ffmpeg"
+def _ffmpeg(home: Path | None = None) -> str:
+    return require_media_tool("ffmpeg", home, auto_install=True)
 
 
-def _ffprobe() -> str:
-    return os.environ.get("FFPROBE_BIN") or "ffprobe"
+def _ffprobe(home: Path | None = None) -> str:
+    return require_media_tool("ffprobe", home, auto_install=True)
 
 
-def _duration(path: Path) -> float:
-    # util.run maps a missing ffprobe (PATH or FFPROBE_BIN) to E_FFMPEG with the
-    # install hint instead of letting a bare FileNotFoundError escape.
+def _duration(path: Path, *, home: Path | None = None) -> float:
     out = run(
-        [_ffprobe(), "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+        [_ffprobe(home), "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
         timeout=30,
     )
     try:
@@ -570,8 +576,8 @@ def _duration(path: Path) -> float:
         return 0.0
 
 
-def _chunks(audio_path: Path, seconds: int = 1800) -> list[tuple[Path, float]]:
-    total = _duration(audio_path)
+def _chunks(audio_path: Path, seconds: int = 1800, *, home: Path | None = None) -> list[tuple[Path, float]]:
+    total = _duration(audio_path, home=home)
     if total <= seconds and audio_path.stat().st_size <= 45 * 1024 * 1024:
         return [(audio_path, 0.0)]
     tmpdir = Path(tempfile.mkdtemp(prefix="vp-cloud-asr-"))
@@ -582,7 +588,7 @@ def _chunks(audio_path: Path, seconds: int = 1800) -> list[tuple[Path, float]]:
         while start < total:
             target = tmpdir / f"chunk-{index}.mp3"
             run(
-                [_ffmpeg(), "-y", "-loglevel", "error", "-ss", str(start), "-t", str(seconds),
+                [_ffmpeg(home), "-y", "-loglevel", "error", "-ss", str(start), "-t", str(seconds),
                  "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(target)],
                 timeout=180,
             )
@@ -606,14 +612,14 @@ def _chunks(audio_path: Path, seconds: int = 1800) -> list[tuple[Path, float]]:
 def transcribe(cfg: Config, audio_path: str | Path, *, language: str | None = None) -> dict[str, Any]:
     key = load_key(cfg)
     if not key:
-        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "还没有配置云端 API Key。", "在设置页粘贴 Key。")
+        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
     data = _read_config(cfg)
     model = data["asr_model"]
     segments: list[dict[str, Any]] = []
     # Qwen3-ASR rejects verbose_json and returns no segment timestamps. A 120s
     # chunk keeps a citation inside two minutes instead of one 30-minute blob.
     qwen_like = model.lower().startswith("qwen/")
-    chunk_list = _chunks(Path(audio_path), seconds=120 if qwen_like else 1800)
+    chunk_list = _chunks(Path(audio_path), seconds=120 if qwen_like else 1800, home=cfg.home)
     detected_language: str | None = None
 
     def post(fmt: str) -> requests.Response:
@@ -655,7 +661,7 @@ def transcribe(cfg: Config, audio_path: str | Path, *, language: str | None = No
                     duration = float((payload.get("usage") or {}).get("duration") or payload.get("duration") or 0)
                     if not duration:
                         try:
-                            duration = _duration(chunk)
+                            duration = _duration(chunk, home=cfg.home)
                         except Exception:
                             duration = 0.0
                     segments.append({
@@ -687,7 +693,7 @@ def _image_data(path: Path) -> str:
 def ocr(cfg: Config, image_path: str | Path, *, prompt: str = "Free OCR.") -> dict[str, Any]:
     key = load_key(cfg)
     if not key:
-        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "还没有配置云端 API Key。", "在设置页粘贴 Key。")
+        raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
     data = _read_config(cfg)
     try:
         response = requests.post(

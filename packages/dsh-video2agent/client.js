@@ -1167,9 +1167,13 @@ window.__ModuleLoader__.load({
     const DY_RE = /https?:\/\/(?:(?:www|m)\.)?douyin\.com\/video\/(\d{15,20})/i
     const DY_SHARE_RE = /https?:\/\/(?:www\.)?iesdouyin\.com\/share\/video\/(\d{15,20})/i
     const DY_SHORT_RE = /https?:\/\/v\.douyin\.com\/[0-9A-Za-z_-]+\/?/i
+    const YT_URL_RE = /https?:\/\/(?:(?:www|m|music)\.)?youtube\.com\/(?:watch\?(?:[^\s#]*&)?v=|shorts\/|live\/|embed\/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i
+    const YT_SHORT_RE = /https?:\/\/(?:www\.)?youtu\.be\/([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])/i
 
     function detectVideoLink(draft) {
       const text = String(draft || '')
+      const yt = text.match(YT_URL_RE) || text.match(YT_SHORT_RE)
+      if (yt) return { url: 'https://www.youtube.com/watch?v=' + yt[1], form: 'youtube' }
       const dyShort = text.match(DY_SHORT_RE)
       if (dyShort) return { url: dyShort[0], form: 'douyin' }
       const dy = text.match(DY_RE) || text.match(DY_SHARE_RE)
@@ -2432,7 +2436,34 @@ window.__ModuleLoader__.load({
           .catch(() => { if (alive) setModels((m) => ({ ...m, state: 'error' })) })
         return () => { alive = false }
       }, [])
-      const modelValue = modelChoice === 'custom' ? modelCustom.trim() : modelChoice
+      const localAsr = models.asr || {}
+      const asrDisabled = localAsr.runtime_available === false
+      const asrUsable = localAsr.usable ?? (!asrDisabled && !!localAsr.cached)
+      const modelValue = modelChoice === 'custom'
+        ? modelCustom.trim()
+        : ((models.tiers || []).find((tier) => tier.id === modelChoice) || {}).model || localAsr.selected
+      const enableAsr = async () => {
+        setModelBusy(true)
+        try {
+          const response = await fetch('/api/video2agent/models', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'enable-asr' }),
+          })
+          const data = await response.json()
+          if (!response.ok || !data.ok) {
+            throw new Error([data.error?.message, data.error?.remedy].filter(Boolean).join(' ') || '无法启用本地识别。')
+          }
+          const refreshed = await fetch('/api/video2agent/models')
+          const status = await refreshed.json()
+          if (!refreshed.ok || !status.ok) throw new Error('无法读取识别状态，请刷新后重试。')
+          setModels({ ...status, state: 'ready', error: '' })
+        } catch (error) {
+          setModels((m) => ({ ...m, error: error.message }))
+        } finally {
+          setModelBusy(false)
+        }
+      }
       const downloadModel = async () => {
         if (!modelValue) { setModels((m) => ({ ...m, error: '填写模型 ID 或本地路径' })); return }
         setModelBusy(true)
@@ -2444,7 +2475,7 @@ window.__ModuleLoader__.load({
           })
           const data = await response.json().catch(() => null)
           if (!data || data.ok === false) throw new Error((data && data.error && data.error.message) || '下载失败')
-          setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: data.model, cached: true, bytes: data.bytes || 0, path: data.path }, error: '' }))
+          setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: data.model, cached: true, usable: true, bytes: data.bytes || 0, path: data.path }, error: '' }))
         } catch (e) {
           setModels((m) => ({ ...m, error: String((e && e.message) || e) }))
         } finally {
@@ -2466,7 +2497,7 @@ window.__ModuleLoader__.load({
           setModels({ ...data, state: 'ready', error: '' })
           setModelChoice(data.tier || 'custom')
           setModelCustom(data.custom ? ((data.asr && data.asr.selected) || chosen) : '')
-          if (download) {
+          if (download && data.asr?.runtime_available !== false && !data.asr?.cached) {
             const dlResponse = await fetch('/api/video2agent/models', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -2474,7 +2505,7 @@ window.__ModuleLoader__.load({
             })
             const dl = await dlResponse.json().catch(() => null)
             if (!dl || dl.ok === false) throw new Error((dl && dl.error && dl.error.message) || '下载失败')
-            setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: dl.model || chosen, cached: true, bytes: dl.bytes || 0, path: dl.path }, error: '' }))
+            setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: dl.model || chosen, cached: true, usable: true, bytes: dl.bytes || 0, path: dl.path }, error: '' }))
           }
         } catch (e) {
           setModels((m) => ({ ...m, error: String((e && e.message) || e) }))
@@ -2904,7 +2935,7 @@ window.__ModuleLoader__.load({
           h('div', { 'data-vp-bili-head': '' },
             h('span', { 'data-vp-bili-title': '' }, '获取 API Key'),
           ),
-          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px', fontWeight: '600' } }, '无需充值，即刻白嫖'),
+          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px', fontWeight: '600' } }, '可查看服务商提供的免费额度'),
           h('div', { 'data-vp-bili-actions': '', style: { marginTop: '8px', flexWrap: 'wrap' } },
             h('a', { href: cloud.invite_url || 'https://cloud.siliconflow.cn/i/gFnkeTR4', target: '_blank', rel: 'noreferrer noopener', 'data-vp-bili-btn': '', 'data-vp-site': 'cn' }, '国内站 · 邀请注册'),
             h('a', { href: cloud.international_url || 'https://www.siliconflow.com', target: '_blank', rel: 'noreferrer noopener', 'data-vp-bili-btn': '', 'data-vp-site': 'intl' }, '国际站 · 无邀请码')
@@ -2930,7 +2961,7 @@ window.__ModuleLoader__.load({
               },
             }, '清除')
           ),
-          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '国内站注册可获得赠金，并支持作者的肥鱼获得更多米饭！(๑•̀ㅂ•́)و✧'),
+          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '国内站注册可获得赠金'),
           cloud.source === 'env' ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '当前使用的是系统环境中的 Key。') : null,
           cloud.testMessage ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, cloud.testMessage) : null,
           cloud.key_error ? h('div', { 'data-vp-warn': 'err', style: { marginTop: '6px' } }, cloud.key_error.message || '保存的 Key 无法解密，请重新保存。') : null,
@@ -3031,18 +3062,23 @@ window.__ModuleLoader__.load({
                       style: { flex: '1', minWidth: '220px', padding: '7px 9px', borderRadius: '9px' },
                       onChange: (e) => setModelCustom(e.target.value),
                     }),
-                    h('button', { 'data-vp-bili-btn': '', disabled: modelBusy || !modelCustom.trim(), onClick: () => selectModel(modelCustom, true) }, modelBusy ? '处理中…' : '下载并使用')
+                    h('button', { 'data-vp-bili-btn': '', disabled: modelBusy || !modelCustom.trim(), onClick: () => selectModel(modelCustom, !asrDisabled) }, modelBusy ? '处理中…' : asrDisabled ? '选择模型' : '下载并使用')
                   ),
-                  h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '填 HuggingFace 模型 ID 会自动下载；例如 deepdml/faster-whisper-large-v3-turbo-ct2')
+                  h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '可使用模型名称或已有的本地模型')
                 ) : null,
                 h('div', { 'data-vp-bili-actions': '', style: { marginTop: '8px', flexWrap: 'wrap' } },
                   h('span', { 'data-vp-bili-hint': '', 'data-vp-model-state': models.state, style: { flex: '1' } },
                     models.state === 'error'
                       ? '当前：读取失败'
                       : models.state === 'ready'
-                        ? '当前：' + ((models.asr && models.asr.selected) || '未选择') + (models.asr && models.asr.cached ? ' · 已下载' : ' · 未下载')
+                        ? '当前：' + (localAsr.selected || '未选择') + (asrDisabled
+                          ? ' · 尚未启用本地识别'
+                          : localAsr.runtime_available === undefined
+                            ? (localAsr.cached ? ' · 已下载' : ' · 未下载')
+                            : (asrUsable ? ' · 可用' : ' · 已启用，需下载模型'))
                         : '当前：读取中…'),
-                  h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || !!(models.asr && models.asr.cached), onClick: downloadModel }, modelBusy ? '下载中…' : ((models.asr && models.asr.cached) ? '已下载' : '下载并加载')),
+                  h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || asrUsable, onClick: asrDisabled ? enableAsr : downloadModel },
+                    asrDisabled ? (modelBusy ? '正在启用…' : '启用本地识别') : (modelBusy ? '下载中…' : asrUsable ? '已下载' : '下载并加载')),
                   h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || !(models.asr && models.asr.cached) || !!models.custom, onClick: uninstallModel }, '卸载')
                 )
               ),
@@ -3235,6 +3271,19 @@ window.__ModuleLoader__.load({
         h('label', { 'data-vp-settings-row': '' },
           h('span', {}, '显示处理卡片'),
           h('input', { type: 'checkbox', checked: !!draft.enabled, onChange: (e) => updateUi({ enabled: e.target.checked }) })
+        ),
+        h('label', { 'data-vp-settings-row': '' },
+          h('span', {}, '默认搜索平台'),
+          h('select', {
+            value: draft.searchPlatform || '',
+            onChange: (e) => updateUi({ searchPlatform: e.target.value }),
+            style: { maxWidth: '210px', padding: '5px 8px', borderRadius: '8px' },
+          },
+            h('option', { value: '' }, '仅 B 站（默认）'),
+            h('option', { value: 'auto' }, '自动（英文 YouTube / 中文 B 站）'),
+            h('option', { value: 'youtube' }, 'YouTube'),
+            h('option', { value: 'youtube_bilibili' }, 'YouTube + B 站')
+          )
         ),
         h('div', { 'data-vp-settings-row': '', 'data-vp-douyin-search': '', style: { flexDirection: 'column', alignItems: 'stretch', gap: '6px' } },
           h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', cursor: 'pointer' } },
@@ -4489,14 +4538,19 @@ window.__ModuleLoader__.load({
       // platform it is actually resolving instead of always saying "B 站".
       const isDouyin = !!(link && link.form === 'douyin')
         || String(data.platform || '').toLowerCase() === 'douyin'
-      const platformLabel = isDouyin ? '抖音视频' : 'B 站视频'
+      const isYoutube = !!(link && link.form === 'youtube')
+        || String(data.platform || '').toLowerCase() === 'youtube'
+      const platformLabel = isYoutube ? 'YouTube 视频' : (isDouyin ? '抖音视频' : 'B 站视频')
       if (state.phase === 'failed') {
         return h('div', { 'data-vp-preview': '' },
           h('div', { 'data-vp-preview-main': '' },
             h('div', { 'data-vp-preview-kicker': '' }, platformLabel + ' · 未能识别'),
             h('div', { 'data-vp-preview-title': '' }, '检查链接，或稍后再试'),
             h('div', { 'data-vp-preview-meta': '' }, h('span', {},
-              isDouyin ? '支持 douyin.com/video、v.douyin.com 短链' : '支持 BV 链接、av 号、b23.tv 短链')))
+              isYoutube
+                ? '支持 youtube.com/watch、youtu.be、shorts 链接'
+                : (isDouyin ? '支持 douyin.com/video、v.douyin.com 短链' : '支持 BV 链接、av 号、b23.tv 短链')))
+          )
         )
       }
       const ready = state.phase === 'ready'

@@ -163,7 +163,8 @@ class BoundaryTests(unittest.TestCase):
 
         # 9.5s of a 10s video with --count 8: no request may pass the media end and
         # the same moment must not be extracted twice.
-        with patch.object(pipeline, "extract_frame", side_effect=fake_extract):
+        with patch.object(pipeline, "extract_frames_batch", return_value={}), \
+                patch.object(pipeline, "extract_frame", side_effect=fake_extract):
             data = pipeline.frames(self.cfg, VID, at_ms=9_500, count=8)
         self.assertTrue(data["ok"])
         self.assertTrue(seen, "at least one frame should be attempted")

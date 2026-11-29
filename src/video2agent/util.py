@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -7,9 +8,33 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
+
+
+@contextmanager
+def try_file_lock(path: Path) -> Iterator[bool]:
+    """Hold a nonblocking OS lock for the lifetime of the open handle."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+        else:
+            yield True
 
 
 class Video2AgentError(Exception):
@@ -233,14 +258,9 @@ def _video2agent_home() -> Path:
 
 
 def _managed_tool_path(name: str) -> str | None:
-    if name not in FFMPEG_TOOLS:
-        return None
-    try:
-        data = json.loads((_video2agent_home() / "tools" / "ffmpeg.json").read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    value = data.get(name) if isinstance(data, dict) else None
-    return str(value) if value and Path(str(value)).is_file() else None
+    from .ffmpeg_tools import managed_tool_path
+
+    return managed_tool_path(name)
 
 
 def _winget_tool_path(name: str) -> str | None:
@@ -248,35 +268,30 @@ def _winget_tool_path(name: str) -> str | None:
         return None
     root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     packages = root / "Microsoft" / "WinGet" / "Packages"
-    if not packages.is_dir():
-        return None
     wanted = name + ".exe"
     try:
         candidates = sorted(
             (p for p in packages.iterdir() if "ffmpeg" in p.name.lower()),
-            key=lambda p: p.name,
+            key=lambda p: ("gyan.ffmpeg" in p.name.lower(), p.name),
             reverse=True,
         )
     except OSError:
         return None
     for package in candidates:
-        for path in package.rglob(wanted):
-            if path.is_file():
-                return str(path)
+        try:
+            for path in package.rglob(wanted):
+                if path.is_file():
+                    return str(path)
+        except OSError:
+            continue
     return None
 
 
 def which(name: str) -> str | None:
     if name in FFMPEG_TOOLS:
-        managed = _managed_tool_path(name)
-        if managed:
-            return managed
-        found = shutil.which(name)
-        if found:
-            return found
-        # WinGet upgrades can leave a stale PATH entry (ffmpeg-8.x) while the
-        # current package lives under WinGet/Packages/Gyan.FFmpeg-*/bin.
-        return _winget_tool_path(name)
+        from .ffmpeg_tools import resolve_tool
+
+        return resolve_tool(name)
     return shutil.which(name)
 
 
@@ -413,24 +428,14 @@ def iter_json_lines(text: str) -> Iterable[dict[str, Any]]:
 def require_tool(name: str, remedy: str | None = None) -> str:
     tool = str(name).lower()
     if tool in FFMPEG_TOOLS:
-        env_key = "FFMPEG_BIN" if tool == "ffmpeg" else "FFPROBE_BIN"
-        override = os.environ.get(env_key)
-        if override:
-            if Path(override).is_file():
-                return override
-            raise Video2AgentError(
-                "E_FFMPEG",
-                f"{env_key} 指向不存在的文件：{override}",
-                remedy or install_hint(tool),
-            )
-        path = which(name)
-        if path:
-            return path
-        raise Video2AgentError(
-            "E_FFMPEG",
-            f"{name} 未安装或不在 PATH 上（视频探测/抽帧需要它）。",
-            remedy or install_hint(name),
-        )
+        from .ffmpeg_tools import require_tool as require_media_tool
+
+        try:
+            return require_media_tool(tool)
+        except Video2AgentError as exc:
+            if remedy:
+                exc.remedy = remedy
+            raise
     path = which(name)
     if not path:
         raise Video2AgentError("E_TOOL_MISSING", f"Required tool not found: {name}", remedy or "Run: video2agent doctor")

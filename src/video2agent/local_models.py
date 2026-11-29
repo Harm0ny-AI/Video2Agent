@@ -7,6 +7,7 @@ Downloads are explicit user actions.
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from importlib import metadata
@@ -16,7 +17,7 @@ from typing import Any
 from .config import Config, save_config
 from .text import whisper_cache_dir, whisper_cache_state
 from .util import Video2AgentError
-from .visual import ocr_available, ocr_engine
+from .visual import ocr_engine
 
 # Conservative, multilingual choices. Speed still depends on actual cores,
 # memory and GPU; the CPU names are examples, not hard requirements.
@@ -68,21 +69,42 @@ def _clean_model(model: str) -> str:
 
 
 def _package_version(name: str) -> str:
+    if not name:
+        return ""
     try:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return ""
 
 
+def asr_runtime_available() -> bool:
+    """Check that the local recognizer can be imported without loading weights."""
+    try:
+        from faster_whisper import WhisperModel
+    except Exception:
+        return False
+    return callable(WhisperModel)
+
+
+def asr_capability(model: str) -> dict[str, Any]:
+    """Report the runtime and weight-cache readiness independently."""
+    state = whisper_cache_state(model)
+    runtime = asr_runtime_available()
+    return {**state, "runtime_available": runtime, "usable": runtime and state["cached"]}
+
+
 def status(cfg: Config, model: str | None = None) -> dict[str, Any]:
     selected = _clean_model(model or str(cfg.get("asr_model") or "small"))
-    state = whisper_cache_state(selected)
+    state = asr_capability(selected)
     tier = next((t for t in TIERS if t["model"] == selected), None)
+    engine_package, _ = ocr_engine()
     return {
         "ok": True,
         "asr": {
             "selected": selected,
             "cached": bool(state.get("cached")),
+            "runtime_available": state["runtime_available"],
+            "usable": state["usable"],
             "bytes": int(state.get("bytes") or 0),
             "path": state.get("path"),
         },
@@ -90,13 +112,13 @@ def status(cfg: Config, model: str | None = None) -> dict[str, Any]:
         "tier": tier["id"] if tier else "custom",
         "custom": tier is None,
         "ocr": {
-            "available": bool(ocr_available()),
+            "available": bool(engine_package),
             "engine": "RapidOCR",
             # rapidocr 3.x ships a pure-Python wheel (works on 3.13); the legacy
             # rapidocr-onnxruntime is kept as a fallback for existing installs.
-            "engine_package": ocr_engine()[0],
-            "version": _package_version(ocr_engine()[0]),
-            "model": "PP-OCRv6" if ocr_engine()[0] == "rapidocr" else "PP-OCRv4",
+            "engine_package": engine_package,
+            "version": _package_version("rapidocr-onnxruntime" if engine_package == "legacy" else engine_package),
+            "model": "PP-OCRv6" if engine_package == "rapidocr" else "PP-OCRv4",
             "builtin": not bool(str(cfg.get("ocr_local_config") or "")),
             "selected": "custom" if str(cfg.get("ocr_local_config") or "") else "builtin",
             "config_path": str(cfg.get("ocr_local_config") or ""),
@@ -226,11 +248,11 @@ def download(cfg: Config, model: str = "") -> dict[str, Any]:
     try:
         from faster_whisper import WhisperModel
     except Exception as exc:  # noqa: BLE001
-        raise Video2AgentError("E_ASR_MISSING", "faster-whisper 未安装。", "pip install faster-whisper") from exc
+        raise Video2AgentError("E_ASR_MISSING", "尚未启用本地语音识别。", "请打开设置页（video2agent ui）启用本地识别，再下载模型。") from exc
     try:
-        WhisperModel(value, device="cpu", compute_type="int8")
+        WhisperModel(os.path.expanduser(value), device="cpu", compute_type="int8")
     except Exception as exc:  # noqa: BLE001
-        raise Video2AgentError("E_MODEL_DOWNLOAD", f"模型下载/加载失败：{exc}", "检查模型 ID、网络和磁盘空间。") from exc
+        raise Video2AgentError("E_MODEL_DOWNLOAD", "无法下载或加载语音模型。", "检查模型名称、网络和磁盘空间后重试。") from exc
     state = whisper_cache_state(value)
     if not state.get("cached"):
         raise Video2AgentError("E_MODEL_DOWNLOAD", "模型还没有落盘。", "检查网络和磁盘空间后重试。")

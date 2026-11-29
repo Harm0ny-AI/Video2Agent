@@ -4,20 +4,25 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
 from .config import Config
+from .ffmpeg_tools import ffmpeg_location_for_ytdlp
 from .links import normalize_video_ref
 from .media import contact_sheet, download_cover, probe
 from .net import assert_public_url
-from .text import language_hint, normalize_text
+from .text import language_hint, normalize_text, parse_subtitle_file
 from .util import Video2AgentError, ensure_dir, iter_json_lines, run, sha256_file, stable_id, which
 
 _BV = re.compile(r"(BV[0-9A-Za-z]{6,})")
+_NATIVE_FORMAT = "best/bestvideo/bestaudio"
 
 
 def _ytdlp() -> list[str]:
@@ -99,23 +104,38 @@ def bilibili_view_metadata(ref: dict[str, Any], cfg: Config, *, timeout: float =
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict) or not data.get("title"):
             return None
+        page = int(parse_qs(urlparse(str(ref.get("url") or "")).query).get("p", ["1"])[0])
+        pages = data.get("pages") or []
+        part = next((item for item in pages if int(item.get("page") or 0) == page), None)
+        # The top-level duration describes the entire anthology.
+        if part is None and (pages or page != 1):
+            return None
+        part = part if part is not None else data
+        canonical = "https://www.bilibili.com/video/" + (bvid or "av" + str(aid))
+        if page > 1:
+            canonical += f"?p={page}"
         return {
             "title": data.get("title"),
             "uploader": (data.get("owner") or {}).get("name"),
-            "duration": data.get("duration"),
+            "duration": part.get("duration"),
+            "cid": part.get("cid"),
             "thumbnail": data.get("pic"),
             "description": data.get("desc") or "",
-            "webpage_url": "https://www.bilibili.com/video/" + (bvid or "av" + str(aid)),
+            "is_live": bool(data.get("is_live")),
+            "webpage_url": canonical,
             "extractor_key": "BiliBili",
             "id": bvid or str(aid),
             "pubdate": data.get("pubdate"),
+            "view_count": (data.get("stat") or {}).get("view"),
         }
     except Exception:
         return None
 
 
-def fetch_metadata(url: str, cfg: Config, *, timeout: float = 45) -> dict[str, Any]:
-    cmd = _ytdlp() + ["--dump-single-json", "--skip-download"] + _common_args(cfg, url) + [url]
+def fetch_metadata(url: str, cfg: Config, *, timeout: float = 45, lightweight: bool = False) -> dict[str, Any]:
+    # With no explicit format, yt-dlp probes FFmpeg to choose its default.
+    options = ["--ignore-config", "-f", _NATIVE_FORMAT] if lightweight else []
+    cmd = _ytdlp() + options + ["--dump-single-json", "--skip-download"] + _common_args(cfg, url) + [url]
     res = run(cmd, timeout=timeout)
     if not res.ok:
         detail = (res.stderr or res.stdout).strip()[-1200:]
@@ -135,30 +155,165 @@ def _safe_filename(name: str) -> str:
     return name[:80] or "video"
 
 
+def _pick_subtitle_spec(meta: dict[str, Any]) -> list[str]:
+    """Choose at most one subtitle track to avoid YouTube HTTP 429 on multi-track wildcards."""
+    manual_raw = meta.get("subtitles")
+    auto_raw = meta.get("automatic_captions")
+    orig_lang = str(meta.get("language") or "").strip()
+
+    def _keys(raw: Any) -> list[str]:
+        if not isinstance(raw, dict):
+            return []
+        return [str(k) for k in raw.keys() if str(k) and str(k) != "live_chat"]
+
+    def _pick_manual(keys: list[str]) -> str:
+        if orig_lang:
+            if orig_lang in keys:
+                return orig_lang
+            prefixed = sorted((k for k in keys if k.startswith(orig_lang + "-")), key=len)
+            if prefixed:
+                return prefixed[0]
+        for pref in ("en", "en-US", "en-GB", "en-orig", "zh-Hans", "zh-CN", "zh-Hant", "zh-TW", "zh"):
+            if pref in keys:
+                return pref
+        en_zh = sorted((k for k in keys if k.startswith(("en", "zh"))), key=len)
+        if en_zh:
+            return en_zh[0]
+        return keys[0]
+
+    def _pick_auto(keys: list[str]) -> str:
+        if orig_lang:
+            for cand in (f"{orig_lang}-orig", orig_lang):
+                if cand in keys:
+                    return cand
+        orig_keys = [k for k in keys if k.endswith("-orig")]
+        for pref in ("en-orig", "zh-Hans-orig", "zh-orig"):
+            if pref in orig_keys:
+                return pref
+        if orig_keys:
+            return orig_keys[0]
+        for pref in ("en", "zh-Hans", "zh-Hant", "zh", "en-US", "en-GB"):
+            if pref in keys:
+                return pref
+        # Avoid cross-language auto-translations like "en-de" or "zh-Hans-en".
+        regional = {"en-US", "en-GB", "zh-CN", "zh-TW", "zh-HK", "zh-Hans", "zh-Hant", "pt-BR", "es-419"}
+        primary = sorted((k for k in keys if "-" not in k or k in regional), key=len)
+        if primary:
+            return primary[0]
+        return keys[0]
+
+    manual_keys = _keys(manual_raw)
+    if manual_keys:
+        return ["--write-subs", "--sub-langs", _pick_manual(manual_keys), "--convert-subs", "vtt"]
+    auto_keys = _keys(auto_raw)
+    if auto_keys:
+        return ["--write-auto-subs", "--sub-langs", _pick_auto(auto_keys), "--convert-subs", "vtt"]
+    if "subtitles" in meta or "automatic_captions" in meta:
+        return []
+    return ["--write-subs", "--sub-langs", "en,zh-Hans,zh-CN,zh", "--convert-subs", "vtt"]
+
+
+def _is_subtitle_download_error(detail: str) -> bool:
+    low = detail.lower()
+    return (
+        "unable to download video subtitles" in low
+        or ("429" in low and ("sub" in low or "caption" in low or "too many requests" in low))
+        or "convert-subs" in low
+    )
+
+
+def youtube_subtitles(url: str, cfg: Config, metadata: dict[str, Any], *,
+                      timeout: float = 30) -> tuple[list[dict[str, Any]], dict[str, Any] | None] | None:
+    """Read one native subtitle track. None means the full path may try conversion."""
+    spec = _pick_subtitle_spec(metadata)
+    if not spec:
+        return [], None
+    mode, _, lang = spec[:3]
+    tracks = metadata.get("subtitles" if mode == "--write-subs" else "automatic_captions") or {}
+    native = [track for track in tracks.get(lang, []) if track.get("ext") in {"vtt", "srt"}]
+    if not native:
+        return None
+    # Restrict the info file to this track and omit the URL used by yt-dlp to
+    # re-extract metadata after a download error (including subtitle HTTP 429).
+    info = {**metadata, "subtitles": {}, "automatic_captions": {}}
+    info.pop("webpage_url", None)
+    info.pop("requested_subtitles", None)
+    info["subtitles" if mode == "--write-subs" else "automatic_captions"] = {lang: native}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            infofile = folder / "info.json"
+            infofile.write_text(json.dumps(info), encoding="utf-8")
+            res = run(_ytdlp() + _common_args(cfg, url) + [
+                "--ignore-config", "--skip-download", "--no-simulate",
+                "--load-info-json", str(infofile), mode, "--sub-langs", lang,
+                "--sub-format", "vtt/srt", "--retries", "0", "-f", _NATIVE_FORMAT,
+                "-o", str(folder / "caption.%(ext)s"),
+            ], timeout=timeout)
+            if res.ok:
+                for path in find_downloaded_subtitles(folder):
+                    segments = parse_subtitle_file(path, source="caption")
+                    if segments:
+                        return segments, {
+                            "platform": "youtube", "endpoint": "youtube",
+                            "kind": "youtube_caption", "lan": lang, "file": path.name,
+                        }
+    except (Video2AgentError, OSError, ValueError):
+        pass
+    return [], None
+
+
 def download_video(url: str, cfg: Config, *, video_id: str, timeout: float = 3600,
-                   cache_slot: str | None = None) -> tuple[Path, dict[str, Any]]:
-    meta = fetch_metadata(url, cfg)
+                   cache_slot: str | None = None, metadata: dict[str, Any] | None = None,
+                   skip_subtitles: bool = False) -> tuple[Path, dict[str, Any]]:
+    meta = metadata if metadata is not None else fetch_metadata(url, cfg)
     out_dir = ensure_dir(cfg.media_dir / video_id / (cache_slot or ""))
     template = str(out_dir / "source.%(ext)s")
-    cmd = _ytdlp() + [
-        "-f", str(cfg.get("ytdlp_format")),
-        "--merge-output-format", "mp4",
-        # Three videos once burned ~20 minutes on a stalled Bilibili CDN before
-        # failing with E_DOWNLOAD: yt-dlp's default is ten retries per download and
-        # ten per fragment, so one dead mirror multiplied the wait. Three of each
-        # bounds a dead mirror to about a minute (measured 81s against a server
-        # that sends headers then stalls). --socket-timeout is deliberately not
-        # set: yt-dlp already defaults to 20s, and passing it would override a
-        # user's own yt-dlp configuration.
-        "--retries", "3",
-        "--fragment-retries", "3",
-        "--write-subs", "--write-auto-subs",
-        "--sub-langs", "zh.*,en.*",
-        "--convert-subs", "vtt",
-        "--print", "after_move:filepath",
-        "-o", template,
-    ] + _common_args(cfg, url) + [url]
-    res = run(cmd, timeout=timeout)
+    sub_args = [] if skip_subtitles else _pick_subtitle_spec(meta)
+    location = ffmpeg_location_for_ytdlp(cfg.home, auto_install=True)
+    tool_args = ["--ffmpeg-location", location] if location else []
+
+    def _build_cmd(extra_sub_args: list[str], input_args: list[str]) -> list[str]:
+        return _ytdlp() + [
+            "-f", str(cfg.get("ytdlp_format")),
+            "--merge-output-format", "mp4",
+            *tool_args,
+            # Three videos once burned ~20 minutes on a stalled Bilibili CDN before
+            # failing with E_DOWNLOAD: yt-dlp's default is ten retries per download and
+            # ten per fragment, so one dead mirror multiplied the wait. Three of each
+            # bounds a dead mirror to about a minute (measured 81s against a server
+            # that sends headers then stalls). --socket-timeout is deliberately not
+            # set: yt-dlp already defaults to 20s, and passing it would override a
+            # user's own yt-dlp configuration.
+            "--retries", "3",
+            "--fragment-retries", "3",
+            *extra_sub_args,
+            "--print", "after_move:filepath",
+            "-o", template,
+        ] + _common_args(cfg, url) + input_args
+
+    # The fast-path probe already extracted the formats and their signed URLs.
+    # Use them directly when available; a Bilibili view response has no formats.
+    use_info = (metadata is not None or skip_subtitles) and meta.get("formats") and not meta.get("is_live")
+    with (tempfile.TemporaryDirectory() if use_info else nullcontext()) as tmp:
+        input_args = [url]
+        if tmp is not None:
+            infofile = Path(tmp) / "info.json"
+            # yt-dlp otherwise retries by extracting the original URL again.
+            info = {key: value for key, value in meta.items() if key != "webpage_url"}
+            infofile.write_text(json.dumps(info), encoding="utf-8")
+            input_args = ["--load-info-json", str(infofile)]
+        res = run(_build_cmd(sub_args, input_args), timeout=timeout)
+        if not res.ok and sub_args:
+            detail = (res.stderr or res.stdout).strip()[-1600:]
+            if _is_subtitle_download_error(detail):
+                existing_media = [
+                    p for p in sorted(out_dir.glob("source.*"))
+                    if p.suffix.lower() not in (".vtt", ".srt", ".json", ".part", ".ytdl")
+                ]
+                if existing_media:
+                    return existing_media[0], meta
+                res = run(_build_cmd([], input_args), timeout=timeout)
     if not res.ok:
         detail = (res.stderr or res.stdout).strip()[-1600:]
         raise Video2AgentError("E_DOWNLOAD", f"Download failed: {url}\n{detail}", "Check cookies/network or try a direct URL.")
@@ -222,7 +377,7 @@ def _douyin_source(ref: dict[str, Any], cfg: Config, *, cache_slot: str | None =
     target = out_dir / "source.mp4"
     if not (target.is_file() and target.stat().st_size > 50_000):
         download(item, target)
-    info = probe(target)
+    info = probe(target, home=cfg.home)
     title = normalize_text(item.get("title") or info.get("title") or target.stem)
     author = item.get("author") or {}
     stats = item.get("stats") or {}
@@ -274,13 +429,24 @@ def _douyin_source(ref: dict[str, Any], cfg: Config, *, cache_slot: str | None =
     }
 
 
-def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None) -> dict[str, Any]:
+def source_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+    # Persist identity and display fields only. Formats and subtitle URLs expire.
+    return {k: meta[k] for k in (
+        "id", "title", "uploader", "uploader_id", "channel", "channel_id",
+        "duration", "thumbnail", "webpage_url", "description", "tags",
+        "upload_date", "view_count", "is_upower_exclusive", "availability", "cid",
+    ) if meta.get(k) is not None}
+
+
+def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None,
+                   metadata: dict[str, Any] | None = None,
+                   skip_subtitles: bool = False) -> dict[str, Any]:
     text = str(source).strip()
     p = Path(text).expanduser()
     if p.exists() and p.is_file():
         if not path_allowed(p, cfg.get("allowed_roots")):
             raise Video2AgentError("E_PATH_DENIED", f"Path is outside allowed_roots: {p}", "Add the directory to allowed_roots or pass an allowed file.")
-        info = probe(p)
+        info = probe(p, home=cfg.home)
         digest = sha256_file(p)
         vid = stable_id("vid", str(p.resolve()), digest)
         return {
@@ -311,35 +477,40 @@ def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None) -
         )
     if re.match(r"https?://", text, re.I):
         assert_public_url(text, allow_private=bool(cfg.get("allow_private_urls")))
-        meta = fetch_metadata(text, cfg)
         vid = stable_id("vid", text)
         out_dir = ensure_dir(cfg.media_dir / vid / (cache_slot or ""))
-        path, meta2 = (download_video(text, cfg, video_id=vid, cache_slot=cache_slot)
-                       if cache_slot else download_video(text, cfg, video_id=vid))
-        meta = {**meta, **meta2}
-        info = probe(path)
+        options: dict[str, Any] = {}
+        if cache_slot:
+            options["cache_slot"] = cache_slot
+        if metadata is not None:
+            options["metadata"] = metadata
+        if skip_subtitles:
+            options["skip_subtitles"] = True
+        path, meta = download_video(text, cfg, video_id=vid, **options)
+        info = probe(path, home=cfg.home)
         digest = sha256_file(path)
         # Make the final ID content-addressed but keep the directory stable.
         title = normalize_text(meta.get("title") or info.get("title") or path.stem)
+        platform_name = (
+            "youtube"
+            if (ref and ref.get("platform") == "youtube")
+            else (meta.get("extractor_key") or meta.get("extractor") or "url")
+        )
         return {
             "id": vid,
             "kind": "url",
             "uri": text,
             "path": str(path.resolve()),
             "sha256": digest,
-            "platform": meta.get("extractor_key") or meta.get("extractor") or "url",
+            "platform": platform_name,
             "title": title,
             "language": language_hint(title),
             "probe": info,
             # Keep the identity fields: `uploader_id` is what lets a later
             # "this creator's other videos" query work, and `is_upower_exclusive`
             # plus the declared duration explain a truncated download.
-            "meta": {k: meta.get(k) for k in (
-                "id", "title", "uploader", "uploader_id", "channel", "channel_id",
-                "duration", "thumbnail", "webpage_url", "description", "tags",
-                "upload_date", "view_count", "is_upower_exclusive", "availability",
-            ) if meta.get(k) is not None},
-            "subtitles": [str(x) for x in find_downloaded_subtitles(out_dir)],
+            "meta": source_metadata(meta),
+            "subtitles": [] if skip_subtitles else [str(x) for x in find_downloaded_subtitles(out_dir)],
         }
     raise Video2AgentError("E_SOURCE", f"Not a local file or http(s) URL: {source}", "Pass an existing video path or a platform URL.")
 

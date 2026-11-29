@@ -13,8 +13,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from .db import Database
-from .media import audio_profile
+from .db import Database, media_state
+from .media import audio_profile, vad_capability
 from .text import normalize_text
 from .util import Video2AgentError, ensure_dir, not_ready_error
 from .visual import format_inspect_at, pick_diverse_frames, visual_frame_highlights
@@ -101,13 +101,16 @@ def _evenly(items: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
     return [items[i] for i in idx]
 
 
-def _cached_audio_profile(source_path: str, cache_dir: Path, *, max_gaps: int = MAX_SILENCES) -> dict[str, Any] | None:
-    """audio_profile keyed by the source file's size/mtime: a repeat digest skips the ffmpeg/VAD pass."""
+def _cached_audio_profile(source_path: str, cache_dir: Path, *, max_gaps: int = MAX_SILENCES,
+                          home: Path | None = None) -> dict[str, Any] | None:
+    """Reuse measurements for the same source file and available VAD backend."""
     if not source_path or not Path(source_path).exists():
         return None
     try:
         st = Path(source_path).stat()
-        stamp: dict[str, Any] | None = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "max_gaps": max_gaps}
+        stamp: dict[str, Any] | None = {
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "max_gaps": max_gaps, "vad": vad_capability(),
+        }
     except OSError:
         stamp = None
     cache_file = Path(cache_dir) / "audio_profile.json"
@@ -118,7 +121,7 @@ def _cached_audio_profile(source_path: str, cache_dir: Path, *, max_gaps: int = 
                 return cached["profile"]
         except (OSError, ValueError):
             pass
-    profile = audio_profile(source_path, max_gaps=max_gaps)
+    profile = audio_profile(source_path, max_gaps=max_gaps, home=home)
     if stamp and isinstance(profile, dict):
         try:
             ensure_dir(Path(cache_dir))
@@ -177,8 +180,13 @@ def _contact_sheet(frames: list[dict[str, Any]], out_dir: Path, max_frames: int 
 
 
 def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 6,
-           max_ocr: int = 80, compact: bool = False) -> dict[str, Any]:
+           max_ocr: int = 80, compact: bool = False, include_image: bool = True) -> dict[str, Any]:
+    if include_image:
+        from .pipeline import ensure_media_ready
+
+        ensure_media_ready(cfg, video_id, need_index=True)
     with Database(cfg.db_path) as db:
+        db.conn.execute("BEGIN")
         video = db.get_video(video_id)
         if not video:
             raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}", "Run video2agent list.")
@@ -231,21 +239,25 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
                 "confidence": t.get("confidence"),
                 "ocr_reliable": _reliable(t.get("confidence")),
             })
-    sheet, keyframes, placed = _contact_sheet(frames, cfg.derived_dir / video_id / "frames", max_frames)
+    sheet, keyframes, placed = (None, [], 0)
+    if include_image:
+        sheet, keyframes, placed = _contact_sheet(frames, cfg.derived_dir / video_id / "frames", max_frames)
     # Scene boundaries are already stored at ingest; exposing them costs no extra
     # work and tells the model where the picture probably changed.
     cuts = _evenly(scenes[1:], MAX_SCENE_CUTS)
     source_path = str(video.get("source_path") or "")
-    audio = _cached_audio_profile(source_path, cfg.derived_dir / video_id, max_gaps=MAX_SILENCES)
+    audio = None
+    if media_state(video) != "deferred":
+        audio = _cached_audio_profile(source_path, cfg.derived_dir / video_id, max_gaps=MAX_SILENCES, home=cfg.home)
     highlights = visual_frame_highlights(frames, top_k=6) if len(frames) > max(1, int(max_frames or 6)) else None
     warnings: list[dict[str, Any]] = []
     if not segments:
         warnings.append({"code": "NO_TRANSCRIPT", "message": "没有转写；digest 只含画面/OCR。"})
-    if not frames:
+    if include_image and not frames:
         warnings.append({"code": "NO_FRAMES", "message": "没有采样帧；contact sheet 为空。"})
-    elif placed == 0:
+    elif include_image and placed == 0:
         warnings.append({"code": "FRAMES_UNREADABLE", "message": "有采样帧但都读不出来；contact sheet 未生成。"})
-    elif placed < min(max_frames, len(frames)):
+    elif include_image and placed < min(max_frames, len(frames)):
         warnings.append({"code": "CONTACT_SHEET_PARTIAL", "message": f"contact sheet 只放下 {placed} 帧；其余帧损坏或缺失。"})
     if ocr_total > max_ocr:
         warnings.append({"code": "OCR_TRUNCATED", "message": f"OCR 共 {ocr_total} 条，digest 只含前 {max_ocr} 条。"})

@@ -14,7 +14,8 @@ const root = path.resolve(here, '..')
 // Keep every artifact this harness can create inside the repo's .promo subtree.
 // Tests must never touch the live Video2Agent home, a real pip environment, or
 // the host's default temp directory.
-const tempRoot = path.join(root, '.promo', 'tmp', 'vp-host-settings-' + process.pid + '-' + Date.now())
+const tempRoot = path.join(process.env.V2A_TEST_TEMP_ROOT || path.join(root, '.promo', 'tmp'),
+  'vp-host-settings-' + process.pid + '-' + Date.now())
 fs.mkdirSync(tempRoot, { recursive: true })
 const home = path.join(tempRoot, 'home')
 fs.mkdirSync(home, { recursive: true })
@@ -1142,7 +1143,7 @@ await __test.waitForEngineReady()
     return { ok: true, output: 'created' }
   }
   installHooks({
-    probeExtras: async () => ({ ok: true, extras: ['browser'], detail: '' }),
+    probeExtras: async () => ({ ok: true, extras: ['browser', 'asr'], detail: '' }),
     browserRuntime: async () => true,
     createVenv: createStubVenv,
     pipInstall: async (target, options) => {
@@ -1164,7 +1165,7 @@ await __test.waitForEngineReady()
   assert.equal(migrationPips.length, 1, 'one bounded pip attempt')
   assert.equal(migrationPips[0].target.command, migratedVenvPython,
     'pip runs inside the private venv')
-  assert.equal(migrationPips[0].spec, 'video2agent[browser]==' + targetVersion, 'only installed extras are carried over')
+  assert.equal(migrationPips[0].spec, 'video2agent[browser,asr]==' + targetVersion, 'installed local recognition is carried over')
   assert.ok(migrationPips[0].timeoutMs >= 180000, 'an extras migration gets the bounded larger budget')
   assert.equal(migrationPips[0].mirror, false, 'automatic adoption does not take a second mirror path')
   const migratedRecord = readEngineRecord()
@@ -1261,7 +1262,7 @@ await __test.waitForEngineReady()
   // 20b. An extra the old engine had must be proven usable in the new venv.
   // A missing package or a browser runtime that the new Playwright cannot
   // actually launch blocks the switch; the old record/engine stay.
-  for (const scenario of ['missing-package', 'browser-unavailable']) {
+  for (const scenario of ['missing-package', 'browser-unavailable', 'asr-unavailable']) {
     __test.resetEngineUpdate()
     engineVersion = '0.3.4'
     fs.rmSync(managedTools, { force: true })
@@ -1271,7 +1272,9 @@ await __test.waitForEngineReady()
     installHooks({
       probeExtras: async (target) => ({
         ok: true,
-        extras: scenario === 'missing-package' && target.command === builtPython20 ? [] : ['browser'],
+        extras: scenario === 'asr-unavailable'
+          ? (target.command === builtPython20 ? [] : ['asr'])
+          : (scenario === 'missing-package' && target.command === builtPython20 ? [] : ['browser']),
         detail: '',
       }),
       browserRuntime: async () => scenario !== 'browser-unavailable',

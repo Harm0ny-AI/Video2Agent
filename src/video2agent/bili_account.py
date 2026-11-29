@@ -231,7 +231,7 @@ class AccountClient:
             raise self._err(
                 "E_BILI_LOGIN_REQUIRED",
                 "需要先登录 B 站，才能读取收藏夹或历史记录。",
-                "在 Video2Agent 设置页扫码登录，或运行 video2agent biliauth --start。",
+                "请打开设置页（video2agent ui）登录 B 站后重试。",
             )
         jar = MozillaCookieJar(str(path))
         try:
@@ -239,16 +239,16 @@ class AccountClient:
         except Exception as exc:
             raise self._err(
                 "E_BILI_COOKIES",
-                "Cookie 文件无法读取。",
-                "重新扫码登录，或导出一个 Netscape 格式的 cookie 文件。",
+                "无法读取 B 站登录信息。",
+                "请打开设置页（video2agent ui）重新登录 B 站。",
             ) from exc
         session = requests.Session()
         session.cookies.update(jar)
         if not session.cookies.get("SESSDATA"):
             raise self._err(
                 "E_BILI_LOGIN_REQUIRED",
-                "B 站登录已失效，Cookie 中没有 SESSDATA。",
-                "重新扫码登录后再试。",
+                "B 站登录已失效。",
+                "请打开设置页（video2agent ui）重新登录 B 站。",
             )
         session.headers.update({
             "User-Agent": UA,
@@ -308,7 +308,7 @@ class AccountClient:
             return payload.get("data")
         message = str(payload.get("message") or f"B 站错误 {code}")
         if code in (-101, -4009):
-            raise self._err("E_BILI_LOGIN_REQUIRED", f"B 站登录已失效：{message}", "重新扫码登录。")
+            raise self._err("E_BILI_LOGIN_REQUIRED", "B 站登录已失效。", "请打开设置页（video2agent ui）重新登录 B 站。")
         if code == -111:
             raise self._err("E_BILI_CSRF", "B 站 CSRF 校验失败。", "重新登录后再试；写操作没有重试。")
         if code == -102:
@@ -342,7 +342,7 @@ class AccountClient:
     def info(self) -> dict[str, Any]:
         data = self._request("/x/web-interface/nav") or {}
         if not data.get("isLogin"):
-            raise self._err("E_BILI_LOGIN_REQUIRED", "B 站登录已失效。", "重新扫码登录。")
+            raise self._err("E_BILI_LOGIN_REQUIRED", "B 站登录已失效。", "请打开设置页（video2agent ui）重新登录 B 站。")
         return {
             "ok": True,
             "mid": _int(data.get("mid")),

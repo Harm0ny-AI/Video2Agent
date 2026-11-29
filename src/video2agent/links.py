@@ -40,6 +40,12 @@ _DOUYIN_HOSTS = {
     "iesdouyin.com", "www.iesdouyin.com",
 }
 _DOUYIN_SHORT_HOSTS = {"v.douyin.com"}
+_YOUTUBE_HOSTS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+    "youtu.be", "www.youtu.be",
+}
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YT_PATH_ID_RE = re.compile(r"^/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})(?:/|$)")
 _DOUYIN_PATH_ID = re.compile(r"(?:/video/|/share/video/)(\d{15,20})(?:/|$)")
 _DOUYIN_QUERY_ID = re.compile(r"(?:modal_id|aweme_id|item_ids)=(\d{15,20})")
 _DOUYIN_URL_IN_TEXT = re.compile(
@@ -105,6 +111,49 @@ def canonical_douyin_url(aweme_id: str) -> str:
     return f"https://www.douyin.com/video/{aweme_id}"
 
 
+def canonical_youtube_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _youtube_ref(raw: str, parsed) -> dict | None:
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if host in {"youtu.be", "www.youtu.be"}:
+        vid = path.strip("/").split("/")[0] if path.strip("/") else ""
+        if _YT_ID_RE.fullmatch(vid):
+            return {
+                "kind": "youtube",
+                "platform": "youtube",
+                "youtube_id": vid,
+                "url": canonical_youtube_url(vid),
+                "input_kind": "shortlink",
+            }
+        return None
+    if path == "/watch" or path.startswith("/watch/"):
+        v_vals = parse_qs(parsed.query or "").get("v") or []
+        vid = str(v_vals[0]).strip() if v_vals else ""
+        if _YT_ID_RE.fullmatch(vid):
+            return {
+                "kind": "youtube",
+                "platform": "youtube",
+                "youtube_id": vid,
+                "url": canonical_youtube_url(vid),
+                "input_kind": "url",
+            }
+        return None
+    m = _YT_PATH_ID_RE.match(path)
+    if m:
+        vid = m.group(1)
+        return {
+            "kind": "youtube",
+            "platform": "youtube",
+            "youtube_id": vid,
+            "url": canonical_youtube_url(vid),
+            "input_kind": "url",
+        }
+    return None
+
+
 def _douyin_ref(raw: str, parsed) -> dict | None:
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
@@ -137,7 +186,7 @@ def _page_of(parsed) -> int | None:
     try:
         raw = (parse_qs(parsed.query).get("p") or [""])[0]
         page = int(raw)
-        return page if page > 1 else None
+        return page if page >= 1 else None
     except Exception:
         return None
 
@@ -170,6 +219,8 @@ def extract_ref(text: str) -> dict | None:
         return None
     parsed = urlparse(raw)
     host = (parsed.hostname or "").lower()
+    if host in _YOUTUBE_HOSTS:
+        return _youtube_ref(raw, parsed)
     if host in _DOUYIN_HOSTS:
         return _douyin_ref(raw, parsed)
     if host not in _BILI_HOSTS:
@@ -316,6 +367,8 @@ def normalize_video_ref(text: str, *, timeout: float = 8.0, allow_private: bool 
     ref = extract_ref(text)
     if ref is None:
         return None
+    if ref.get("platform") == "youtube":
+        return ref
     if ref.get("platform") == "douyin":
         if ref.get("kind") == "douyin_shortlink":
             aweme_id = resolve_douyin_shortlink(ref["token"], timeout=timeout)
@@ -335,6 +388,9 @@ def normalize_video_ref(text: str, *, timeout: float = 8.0, allow_private: bool 
             f"Short link resolved to a page without a BV id: {final}",
             "Paste the full bilibili.com video URL.",
         )
+    page = _page_of(urlparse(ref["url"]))
+    if page is not None:
+        resolved["url"] = canonical_video_url(resolved["bvid"], page=page)
     resolved["resolved_from"] = ref["url"]
     resolved["input_kind"] = "shortlink"
     return resolved

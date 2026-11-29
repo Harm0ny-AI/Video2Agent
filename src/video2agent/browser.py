@@ -305,7 +305,7 @@ def _validate_profile(result: dict[str, Any], *, is_self: bool) -> dict[str, Any
         raise Video2AgentError(
             "E_DOUYIN_LOGIN",
             "抖音未登录或登录态已失效",
-            "先运行 video2agent douyin login 扫码，再运行 douyin me。",
+            "请打开设置页（video2agent ui）登录抖音后重试。",
         )
     if (not result.get("nickname") and result.get("fans") is None
             and result.get("works") is None):
@@ -1415,7 +1415,7 @@ def user_videos(profile: str, *, tab: str = "works", limit: int = 20,
                 raise Video2AgentError(
                     "E_DOUYIN_LOGIN",
                     "读取“我的作品/喜欢/收藏”需要登录",
-                    "先运行 video2agent douyin login 扫码，再试一次。",
+                    "请打开设置页（video2agent ui）登录抖音后重试。",
                 )
             page = context.new_page()
             api_meta: dict[str, dict[str, Any]] = {}

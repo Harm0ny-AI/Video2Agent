@@ -31,6 +31,21 @@ class TunFakeIpTests(unittest.TestCase):
         with self._resolve_to("198.19.255.254"):
             net.assert_public_url("https://www.youtube.com/watch?v=abc")
 
+    def test_ipv6_fake_ip_and_teredo_sentinels_allowed_while_ula_and_imds_blocked(self):
+        with patch.object(net.socket, "getaddrinfo", return_value=[(10, 1, 6, "", ("2001::1", 0, 0, 0))]):
+            net.assert_public_url("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        with patch.object(net.socket, "getaddrinfo", return_value=[(10, 1, 6, "", ("fc00::5", 0, 0, 0))]):
+            net.assert_public_url("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        with patch.object(net.socket, "getaddrinfo", return_value=[
+            (2, 1, 6, "", ("185.45.5.35", 0)),
+            (10, 1, 6, "", ("2001::1", 0, 0, 0)),
+        ]):
+            net.assert_public_url("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        for blocked in ("fd00:ec2::254", "fd12:3456:789a::1", "fe80::1", "::1"):
+            with patch.object(net.socket, "getaddrinfo", return_value=[(10, 1, 6, "", (blocked, 0, 0, 0))]):
+                with self.assertRaises(Video2AgentError, msg=blocked):
+                    net.assert_public_url("https://example.com/video.mp4", allow_private=False)
+
     def test_real_private_address_still_blocked(self):
         with self._resolve_to("10.0.0.8"):
             with self.assertRaises(Video2AgentError):

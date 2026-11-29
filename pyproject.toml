@@ -4,17 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.3.9"
+version = "0.4.0"
 description = "Want your agent to search & understand videos? Choose Video2Agent! One-click install turns online & local videos into an agent source (Video-MME 87.8%). Local-first; optional login/cloud."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
-authors = [{ name = "DSH-Video2Agent contributors" }]
-keywords = ["video", "agent", "asr", "ocr", "bilibili", "douyin", "favorites", "timestamps", "retrieval", "search", "dsh"]
+authors = [{ name = "Video2Agent contributors" }]
+keywords = ["video", "agent", "mcp", "youtube", "asr", "ocr", "bilibili", "douyin", "favorites", "timestamps", "retrieval", "search", "dsh"]
 dependencies = [
   "numpy>=1.26",
   "Pillow>=10.0",
-  "opencv-python-headless>=4.9",
+  "segno>=1.6",
   # yt-dlp 2026.10.26 addresses the vulnerable executables; 2026.10.21 and older
   # are called out in its own release notes (MITM / certifi).
   "yt-dlp>=2026.10.26",
@@ -22,16 +22,16 @@ dependencies = [
   # certifi < 2026.10.18 ships compromised emSign intermediate CAs in its trust
   # store (GHSA-6q48-6c7w-9gw2, critical). yt-dlp's own floor is 2026.10.19.
   "certifi>=2026.10.19",
-  "faster-whisper>=1.0",
 ]
 
 [project.urls]
-Repository = "https://github.com/Harm0ny-AI/DSH-Video2Agent"
-Homepage = "https://github.com/Harm0ny-AI/DSH-Video2Agent#readme"
-Issues = "https://github.com/Harm0ny-AI/DSH-Video2Agent/issues"
+Repository = "https://github.com/Harm0ny-AI/Video2Agent"
+Homepage = "https://github.com/Harm0ny-AI/Video2Agent#readme"
+Issues = "https://github.com/Harm0ny-AI/Video2Agent/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.6"]
+asr = ["faster-whisper>=1.0"]
 # Local OCR is optional: rapidocr-onnxruntime has no Python 3.13 wheel, so keeping
 # it in the core deps made `pip install video2agent` fail on 3.13 machines (the
 # marketplace one-click install then failed with `No matching distribution`).
@@ -50,6 +50,7 @@ packages = ["src/video2agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/video2agent" = "video2agent/skills/video2agent"
+"skills/video2agent-mcp" = "video2agent/skills/video2agent-mcp"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -69,6 +70,7 @@ ignore = ["E501"]
 include = [
   "src/video2agent",
   "skills/video2agent",
+  "skills/video2agent-mcp",
   "tests",
   "README.md",
   "LICENSE",

@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from video2agent.media import _phash, _sharpness, frame_features, hamming_distance
+from video2agent.media import _edge_density, _line_score, _phash, _sharpness, frame_features, hamming_distance
 
 
 def write_image(path: Path, array: np.ndarray) -> Path:
@@ -126,29 +126,35 @@ class FrameFeatureTests(unittest.TestCase):
         self.assertIn("phash", feats)
 
 
-class HoughLinesShapeTests(unittest.TestCase):
-    """opencv 5 changed HoughLinesP's result shape; both must work."""
+class EdgeAndLineTests(unittest.TestCase):
+    @staticmethod
+    def _stripes(*ranges):
+        gray = np.zeros((90, 160), dtype=np.uint8)
+        for y in range(6, 80, 6):
+            for start, end in ranges:
+                gray[y:y + 2, start:end] = 255
+        return gray
 
-    def test_both_result_shapes_are_scored(self):
-        from unittest.mock import patch
+    def test_single_step_has_one_edge_per_row(self):
+        gray = np.zeros((90, 160), dtype=np.uint8)
+        self.assertEqual(_edge_density(gray), 0)
+        gray[:, 80:] = 255
+        self.assertAlmostEqual(_edge_density(gray), 1 / 160)
 
-        import numpy as np
+    def test_long_lines_reach_the_visual_threshold(self):
+        gray = self._stripes((4, 154))
+        self.assertGreaterEqual(_line_score(gray), 0.30)
+        self.assertEqual(_line_score(gray), _line_score(gray.copy()))
+        self.assertLessEqual(_line_score(gray), 1.0)
 
-        try:
-            from video2agent import media
-        except Exception:  # pragma: no cover - numpy always present here
-            self.skipTest("media stack unavailable")
-        if media.cv2 is None:  # pragma: no cover
-            self.skipTest("opencv unavailable")
-        gray = np.zeros((100, 200), dtype=np.uint8)
-        rows_v4 = np.array([[[0, 50, 180, 50]], [[10, 60, 190, 60]]], dtype=np.int32)
-        rows_v5 = rows_v4.reshape(-1, 4)
-        with patch.object(media.cv2, "HoughLinesP", return_value=rows_v4):
-            old = media._line_score(gray)
-        with patch.object(media.cv2, "HoughLinesP", return_value=rows_v5):
-            new = media._line_score(gray)
-        self.assertGreater(old, 0.0)
-        self.assertEqual(old, new)
+    def test_small_gaps_are_joined(self):
+        gray = self._stripes((4, 61), (67, 101), (108, 154))
+        self.assertGreaterEqual(_line_score(gray), 0.30)
+
+    def test_short_grid_marks_do_not_form_long_lines(self):
+        gray = self._stripes((10, 25), (50, 65), (90, 105), (130, 145))
+        self.assertGreater(_edge_density(gray), 0.05)
+        self.assertLess(_line_score(gray), 0.10)
 
 
 if __name__ == "__main__":

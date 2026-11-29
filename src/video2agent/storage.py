@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .db import Database
-from .util import now_iso, pid_alive
+from .db import Database, media_lock_path, media_state
+from .util import now_iso, pid_alive, try_file_lock
 
 
 def dir_size(path: str | Path) -> int:
@@ -145,12 +145,23 @@ def _active_media_ids(db: Database, video_id: str | None = None) -> set[str]:
 
 def purge_video(cfg: Config, db: Database, video_id: str, *, reason: str = "expiry") -> dict[str, Any]:
     """Delete one cache entry: media, derived files, cover and all DB rows."""
+    with try_file_lock(media_lock_path(cfg.home, video_id)) as acquired:
+        if not acquired:
+            return _busy_release(db.get_video(video_id) or {}, video_id, reason)
+        return _purge_video(cfg, db, video_id, reason=reason)
+
+
+def _busy_release(video: dict[str, Any], video_id: str, reason: str) -> dict[str, Any]:
+    return {"video_id": video_id, "title": video.get("title"), "bytes": 0,
+            "reason": reason, "error": "busy_analyzing"}
+
+
+def _purge_video(cfg: Config, db: Database, video_id: str, *, reason: str) -> dict[str, Any]:
     video = db.get_video(video_id) or {}
     # The plan filtered analyzing, but a direct call or a race must not delete a
     # video that started analyzing after the plan was built.
     if video.get("status") == "analyzing" or _active_media_ids(db, video_id):
-        return {"video_id": video_id, "title": video.get("title"), "bytes": 0,
-                "reason": reason, "error": "busy_analyzing"}
+        return _busy_release(video, video_id, reason)
     paths = _video_cache_paths(cfg, video) if video else []
     cache_bytes = 0
     failed: list[str] = []
@@ -208,7 +219,9 @@ def release_media(cfg: Config, db: Database, video_id: str, *, reason: str = "ex
     rows stay, and anything that needs pixels says the media must be fetched
     again.
     """
-    with db.conn:
+    with try_file_lock(media_lock_path(cfg.home, video_id)) as acquired, db.conn:
+        if not acquired:
+            return _busy_release(db.get_video(video_id) or {}, video_id, reason)
         # A running rebuild registers its video ID before touching these cache
         # paths. Recheck while holding the writer slot so that claim and release
         # cannot cross between the status read and file deletion.
@@ -217,8 +230,7 @@ def release_media(cfg: Config, db: Database, video_id: str, *, reason: str = "ex
         if not video:
             return {"video_id": video_id, "bytes": 0, "exists": False}
         if video.get("status") == "analyzing" or _active_media_ids(db, video_id):
-            return {"video_id": video_id, "title": video.get("title"), "bytes": 0,
-                    "reason": reason, "error": "busy_analyzing"}
+            return _busy_release(video, video_id, reason)
         cache_bytes = 0
         failed: list[str] = []
         for target in _video_cache_paths(cfg, video):
@@ -244,7 +256,8 @@ def release_media(cfg: Config, db: Database, video_id: str, *, reason: str = "ex
         marker = now_iso() if source_removed else None
         warnings = [w for w in (video.get("warnings") or [])
                     if not isinstance(w, dict) or w.get("code") not in {"MEDIA_RELEASED", "FRAMES_RELEASED"}]
-        warnings.extend(_media_released_warning() if source_removed else _frames_released_warning())
+        if media_state(video) != "deferred":
+            warnings.extend(_media_released_warning() if source_removed else _frames_released_warning())
         db.set_media_released(video_id, marker, json.dumps(warnings, ensure_ascii=False))
         return {**result, "media": str(cfg.media_dir / video_id),
                 "derived": str(cfg.derived_dir / video_id), "source_removed": source_removed}

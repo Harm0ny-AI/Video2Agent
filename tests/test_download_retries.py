@@ -12,7 +12,7 @@ class DownloadRetryBounds(unittest.TestCase):
     """A stalled Bilibili CDN node must not cost ten minutes per video."""
 
     def test_retries_and_socket_timeout_are_bounded(self):
-        cfg = Config(Path(tempfile.mkdtemp(prefix="vp-dl-")))
+        cfg = Config(Path(self.enterContext(tempfile.TemporaryDirectory(prefix="vp-dl-"))))
         captured = {}
 
         class Result:
@@ -26,6 +26,7 @@ class DownloadRetryBounds(unittest.TestCase):
             return Result()
 
         with mock.patch.object(sources, "fetch_metadata", return_value={}), \
+             mock.patch.object(sources, "ffmpeg_location_for_ytdlp", return_value=None), \
              mock.patch.object(sources, "run", side_effect=fake_run):
             with self.assertRaises(Video2AgentError):
                 sources.download_video(

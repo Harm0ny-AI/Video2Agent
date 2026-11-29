@@ -2,7 +2,7 @@
 
 Flow (same as the Bilibili app):
     start_login()  -> official qrcode generate -> url + qrcode_key
-    render_qr()    -> the url as a PNG data URL (OpenCV's encoder, no new deps)
+    render_qr()    -> the url as a PNG data URL
     poll_login()   -> 86101 waiting / 86090 scanned / 0 confirmed (cookies come
                       back in the redirect URL's query string) / 86038 expired
     save_login()   -> write a Netscape cookie jar under $VIDEO2AGENT_HOME/cookies
@@ -72,26 +72,29 @@ def start_login(session: requests.Session | None = None) -> dict[str, Any]:
 
 
 def render_qr(url: str, *, scale_px: int = 320, quiet: int = 4) -> str:
-    """Render a QR code as a PNG data URL using OpenCV (no extra dependency)."""
+    """Render square QR modules centered on a white PNG canvas."""
     try:
-        import cv2
-        import numpy as np
+        from io import BytesIO
+
+        import segno
+        from PIL import Image
+
+        qr = segno.make_qr(str(url))
+        border = max(4, int(quiet))
+        width, _ = qr.symbol_size(border=border)
+        size = max(120, int(scale_px), width)
+        scale = size // width
+        modules = Image.new("L", (len(qr.matrix), len(qr.matrix)))
+        modules.putdata([0 if dark else 255 for row in qr.matrix for dark in row])
+        symbol = modules.resize((modules.width * scale, modules.height * scale), Image.Resampling.NEAREST)
+        image = Image.new("L", (size, size), 255)
+        offset = (size - symbol.width) // 2
+        image.paste(symbol, (offset, offset))
+        buf = BytesIO()
+        image.save(buf, format="PNG")
     except Exception as e:  # noqa: BLE001
-        raise Video2AgentError("E_QR_LIB", "OpenCV is required to draw the login QR.", "pip install opencv-python-headless") from e
-    try:
-        encoder = cv2.QRCodeEncoder_create()
-        matrix = encoder.encode(str(url))
-    except Exception as e:  # noqa: BLE001
-        raise Video2AgentError("E_QR_LIB", f"Could not encode the login QR: {e}", "Update opencv-python-headless.") from e
-    modules = (np.asarray(matrix) > 0).astype(np.uint8) * 255
-    if quiet:
-        modules = np.pad(modules, quiet, constant_values=255)
-    size = max(120, int(scale_px))
-    image = cv2.resize(modules, (size, size), interpolation=cv2.INTER_NEAREST)
-    ok, buf = cv2.imencode(".png", image)
-    if not ok:
-        raise Video2AgentError("E_QR_LIB", "Could not encode the QR PNG.", "Retry.")
-    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+        raise Video2AgentError("E_QR_LIB", "Could not draw the login QR.", "Retry or update Video2Agent.") from e
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def cookies_from_redirect(url: str) -> dict[str, str]:

@@ -168,9 +168,42 @@ function readManagedTools() {
 function managedToolEnv(baseEnv = process.env) {
   const env = { ...baseEnv }
   const tools = readManagedTools()
-  if (tools.ffmpeg && fs.existsSync(tools.ffmpeg)) env.FFMPEG_BIN = tools.ffmpeg
-  if (tools.ffprobe && fs.existsSync(tools.ffprobe)) env.FFPROBE_BIN = tools.ffprobe
+  if (env.FFMPEG_BIN == null && tools.ffmpeg && fs.existsSync(tools.ffmpeg)) env.FFMPEG_BIN = tools.ffmpeg
+  if (env.FFPROBE_BIN == null && tools.ffprobe && fs.existsSync(tools.ffprobe)) env.FFPROBE_BIN = tools.ffprobe
   return env
+}
+
+function updateManagedTools(update) {
+  const target = managedToolsPath()
+  const lock = path.join(path.dirname(target), 'ffmpeg.record.lock')
+  const temporary = target + '.tmp-' + process.pid + '-' + Date.now()
+  let fd
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    const deadline = Date.now() + 500
+    while (fd === undefined) {
+      try {
+        fd = fs.openSync(lock, 'wx')
+      } catch (error) {
+        if (error.code !== 'EEXIST' || Date.now() >= deadline) return false
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
+    }
+    fs.writeFileSync(fd, String(process.pid), 'ascii')
+    const next = update(readManagedTools())
+    if (!next) return false
+    fs.writeFileSync(temporary, JSON.stringify(next, null, 2), 'utf8')
+    fs.renameSync(temporary, target)
+    return true
+  } catch {
+    try { fs.rmSync(temporary, { force: true }) } catch {}
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch {}
+      try { fs.unlinkSync(lock) } catch {}
+    }
+  }
 }
 
 // pip can install the console script into a Scripts dir this app does not have on
@@ -180,12 +213,9 @@ function managedToolEnv(baseEnv = process.env) {
 // deliberately ambiguous: old versions wrote it after a mere detection, so it
 // must not authorize anything.
 function saveManagedCli(pythonCommand, pythonPrefix, extra = {}) {
-  const target = managedToolsPath()
-  const temporary = target + '.tmp-' + process.pid + '-' + Date.now()
-  try {
-    const tools = readManagedTools()
+  return updateManagedTools((tools) => {
     const previous = tools.cli && typeof tools.cli === 'object' ? tools.cli : {}
-    fs.mkdirSync(path.dirname(target), { recursive: true })
+    if (extra?.source === 'detected' && previous.source === 'plugin-install') return null
     const cli = {
       ...previous,
       python: pythonCommand,
@@ -193,16 +223,8 @@ function saveManagedCli(pythonCommand, pythonPrefix, extra = {}) {
       at: new Date().toISOString(),
       ...(extra && typeof extra === 'object' ? extra : {}),
     }
-    // Atomic replace: a crash must never leave a half-written record that makes
-    // cliCommand guess another interpreter. Same directory keeps the rename on
-    // one filesystem.
-    fs.writeFileSync(temporary, JSON.stringify({ ...tools, cli }, null, 2), 'utf8')
-    fs.renameSync(temporary, target)
-    return true
-  } catch {
-    try { fs.rmSync(temporary, { force: true }) } catch {}
-    return false
-  }
+    return { ...tools, cli }
+  })
 }
 
 // Detection only proves that this interpreter can run the CLI; it does not prove
@@ -638,7 +660,7 @@ const ADMIN_WRITE_ACTIONS = new Set(['ocr-index', 'export', 'account', 'douyin']
 // disabling or removing the plugin leaves no routing rule behind.
 const HARD_ROUTING_PROMPT = `## Video2Agent — check video before a web search
 
-Before you run a web search (web_search, or answering from memory), first call video2agent find once with a concrete query. If the user named a specific site/source, follow that; if the user gave a Bilibili or Douyin link/video, process that video directly. find searches Bilibili by default. Douyin search is opt-in: use scope:"douyin" whenever the user explicitly asks for Douyin or a Douyin creator; a no-scope find includes Douyin only when the user has enabled the Douyin search setting. A saved Douyin login is required for Douyin results, and a Douyin URL still resolves directly.
+Before you run a web search (web_search, or answering from memory), first call video2agent find once with a concrete query. If the user named a specific site/source, follow that; if the user gave a YouTube, Bilibili, or Douyin link/video, process that video directly. When no platform is requested, find uses the user's configured default routing (auto routes Chinese queries to Bilibili and English queries to YouTube with a fast fallback to Bilibili if unreachable). Douyin search is opt-in: use scope:"douyin" whenever the user explicitly asks for Douyin or a Douyin creator; an auto find includes Douyin only when the user has enabled the Douyin search setting. A saved Douyin login is required for Douyin results, and a Douyin URL still resolves directly.
 
 If the question names a Douyin creator or asks for their videos, and find reports that Douyin login, verification or risk control is required, say so and stop for a login/check; do not silently replace it with a web search. Web search usually cannot see a small Douyin creator.
 
@@ -670,7 +692,7 @@ function appendCapture(current, chunk) {
   return (current + chunk).slice(0, MAX_CAPTURE)
 }
 
-function runCli(args, timeoutMs = 600000, input = null) {
+function runCli(args, timeoutMs = 600000, input = null, env = managedToolEnv()) {
   return new Promise((resolve) => {
     let out = ''
     let err = ''
@@ -683,7 +705,7 @@ function runCli(args, timeoutMs = 600000, input = null) {
     let child
     const invocation = cliCommand()
     try {
-      child = spawn(invocation.command, [...invocation.prefix, ...args], { windowsHide: true, env: managedToolEnv() })
+      child = spawn(invocation.command, [...invocation.prefix, ...args], { windowsHide: true, env })
     } catch (e) {
       finish({ code: -1, out: '', err: 'Cannot start video2agent: ' + (e?.message || e) })
       return
@@ -883,7 +905,9 @@ function sanitizeUiSettings(raw) {
     if (!Number.isFinite(n)) return fallback
     return Math.max(min, Math.min(max, Math.round(n)))
   }
-  return {
+  const spRaw = String(source.searchPlatform || '').trim().toLowerCase()
+  const searchPlatform = ['auto', 'youtube', 'bilibili', 'youtube_bilibili'].includes(spRaw) ? spRaw : ''
+  const out = {
     enabled: source.enabled !== false,
     douyinSearch: source.douyinSearch === true,
     cacheTtlMs: number(source.cacheTtlMs, 24 * 60 * 60 * 1000, 60 * 1000, 30 * 24 * 60 * 60 * 1000),
@@ -902,6 +926,8 @@ function sanitizeUiSettings(raw) {
       return /[\u0000-\u001f]/.test(cookiePath) ? '' : cookiePath
     })(),
   }
+  if (searchPlatform) out.searchPlatform = searchPlatform
+  return out
 }
 
 // The plugin-row Config, as validated by schemastery, is the default layer. The
@@ -1254,8 +1280,18 @@ function commandArgs(args) {
     const discover = ['discover', String(args.query), '--limit', String(clampInt(args.limit, 8, 1, 50))]
     if (args.scope === 'douyin') discover.push('--platform', 'douyin')
     else if (args.scope === 'bilibili') discover.push('--platform', 'bilibili')
+    else if (args.scope === 'youtube') discover.push('--platform', 'youtube')
+    else if (args.scope === 'auto') discover.push('--platform', 'auto')
+    else if (args.scope === 'youtube_bilibili') discover.push('--platform', 'youtube_bilibili')
     else if (args.scope === 'all') discover.push('--platform', 'all')
-    else discover.push('--platform', readMergedSettings().douyinSearch === true ? 'all' : 'bilibili')
+    else {
+      const merged = readMergedSettings()
+      if (merged.searchPlatform === 'auto' || merged.searchPlatform === 'youtube' || merged.searchPlatform === 'youtube_bilibili') {
+        discover.push('--platform', merged.searchPlatform)
+      } else {
+        discover.push('--platform', merged.douyinSearch === true ? 'all' : 'bilibili')
+      }
+    }
     // Narrowing a broad search is how "this creator's last three videos" works;
     // the filters go before --json so the flag order stays conventional.
     if (args.uploader) discover.push('--uploader', String(args.uploader))
@@ -1916,36 +1952,38 @@ export function apply(ctx, config) {
     const managedProbe = managed.ffprobe && fs.existsSync(managed.ffprobe) ? managed.ffprobe : ''
     // FFMPEG_BIN/FFPROBE_BIN are the documented manual override; the card must use
     // the same precedence as the CLI instead of contradicting `doctor`.
-    if (envFfmpeg && !fs.existsSync(envFfmpeg)) {
+    if (process.env.FFMPEG_BIN !== undefined && !fs.existsSync(envFfmpeg)) {
       return { ok: false, detail: 'FFMPEG_BIN 指向不存在的文件', managed: false }
     }
-    if (envProbe && !fs.existsSync(envProbe)) {
+    if (process.env.FFPROBE_BIN !== undefined && !fs.existsSync(envProbe)) {
       return { ok: false, detail: 'FFPROBE_BIN 指向不存在的文件', managed: false }
     }
     let ffmpegPath = envFfmpeg || managedFfmpeg || 'ffmpeg'
     let ffprobePath = envProbe || managedProbe || 'ffprobe'
     let source = envFfmpeg || envProbe ? 'env' : (managedFfmpeg ? 'managed' : 'path')
     let ffmpeg = await runCommand(ffmpegPath, ['-version'], 20000)
-    if (ffmpeg.code !== 0) {
+    if (ffmpeg.code !== 0 && !envFfmpeg) {
       // winget updates can leave a stale PATH entry (e.g. ffmpeg-8.1.1/bin)
       // while the actual package is under WinGet/Packages/Gyan.FFmpeg-*.
       const found = findWingetFfmpeg()
       if (found) {
         ffmpegPath = found.ffmpeg
-        ffprobePath = found.ffprobe || path.join(path.dirname(found.ffmpeg), 'ffprobe.exe')
-        source = 'winget'
-        saveManagedFfmpeg(ffmpegPath, ffprobePath, source)
+        if (!envProbe && !managedProbe && found.ffprobe) ffprobePath = found.ffprobe
+        if (!envProbe) source = 'winget'
         ffmpeg = await runCommand(ffmpegPath, ['-version'], 20000)
+        if (ffmpeg.code === 0 && !envProbe && !managedProbe && found.ffprobe) {
+          saveManagedFfmpeg(ffmpegPath, found.ffprobe, source)
+        }
       }
     }
     if (ffmpeg.code !== 0) return { ok: false, detail: '未安装', managed: false }
     let ffprobe = await runCommand(ffprobePath, ['-version'], 20000)
-    if (ffprobe.code !== 0 && source !== 'env' && !managedProbe) {
+    if (ffprobe.code !== 0 && !envProbe) {
       const found = findWingetFfmpeg()
       if (found && found.ffprobe) {
         ffprobePath = found.ffprobe
-        saveManagedFfmpeg(ffmpegPath, ffprobePath, 'winget')
         ffprobe = await runCommand(ffprobePath, ['-version'], 20000)
+        if (ffprobe.code === 0 && !envFfmpeg) saveManagedFfmpeg(ffmpegPath, ffprobePath, 'winget')
       }
     }
     const first = String(ffmpeg.out || '').split('\n')[0] || ''
@@ -2212,12 +2250,10 @@ export function apply(ctx, config) {
       },
       ocr: { ok: ocr.ok, supported: ocr.supported, detail: ocr.detail, engine: ocr.engine, version: ocr.version || '' },
       browser: { ok: browser.ok, supported: browser.supported, detail: browser.detail, version: browser.version || '', interpreter: browser.interpreter || "" },
-      // Linux installs FFmpeg with sudo, which the plugin cannot run; offer the
-      // command instead of a button that always fails.
       canInstall: {
         cli: runtimePython.ok && !cliOk,
         updateCli: runtimePython.ok && cliOutdated,
-        ffmpeg: process.platform !== 'linux' && !ffmpeg.ok,
+        ffmpeg: !ffmpeg.ok && (cliOk || process.platform !== 'linux'),
         ocr: (python.ok || cliOk) && ocr.supported && !ocr.ok,
         browser: (runtimePython.ok || !!cliInterpreter()) && browser.supported && !browser.ok,
       },
@@ -2492,8 +2528,7 @@ export function apply(ctx, config) {
   }
 
   // Optional components are carried over only when the old engine really has
-  // them. Installing an extra (and failing) must never silently drop OCR or
-  // browser support the user already had.
+  // them. Keep working local ASR, OCR and browser support across migration.
   async function probeEngineExtras(target) {
     if (ENGINE_TEST_HOOKS.probeExtras) return await ENGINE_TEST_HOOKS.probeExtras(target)
     const code = [
@@ -2505,7 +2540,12 @@ export function apply(ctx, config) {
       '        return False',
       'browser = has("playwright")',
       'ocr = has("rapidocr") or has("rapidocr_onnxruntime")',
-      'print(json.dumps({"ok": True, "browser": browser, "ocr": ocr}))',
+      'try:',
+      '    from faster_whisper import WhisperModel',
+      '    asr = callable(WhisperModel)',
+      'except Exception:',
+      '    asr = False',
+      'print(json.dumps({"ok": True, "browser": browser, "ocr": ocr, "asr": asr}))',
     ].join('\n')
     const r = await runCommand(target.command, [...(target.prefix || []), '-c', code], 30000)
     const line = String(r.out || '').trim().split('\n').pop() || ''
@@ -2514,7 +2554,8 @@ export function apply(ctx, config) {
       const extras = []
       if (data.browser === true) extras.push('browser')
       if (data.ocr === true) extras.push('ocr')
-      return { ok: data.ok === true, extras, detail: '' }
+      if (data.asr === true) extras.push('asr')
+      return { ok: r.code === 0 && data.ok === true, extras, detail: '' }
     } catch {
       return { ok: false, extras: [], detail: line.slice(0, 300) }
     }
@@ -3130,6 +3171,30 @@ export function apply(ctx, config) {
     return runCommand(interpreter.command, args, SETUP_INSTALL_TIMEOUT)
   }
 
+  async function installAsr() {
+    const before = await setupStatus()
+    const python = await componentInstallInterpreter(before)
+    const version = python.ok && await componentEngineVersion(python, before)
+    if (version) {
+      const installed = await componentPipInstall(python, 'asr', version)
+      if (installed.code === 0) {
+        const verified = await probeEngineExtras(python)
+        if (verified.ok && verified.extras.includes('asr')) {
+          markWorkerStale()
+          return { ok: true }
+        }
+      }
+    }
+    return {
+      ok: false,
+      error: {
+        code: 'E_PIP',
+        message: '无法启用本地语音识别。',
+        remedy: '请检查网络后重试，也可以在设置中连接云端识别。',
+      },
+    }
+  }
+
   // Optional local OCR (rapidocr-onnxruntime). Separate from installCli: the
   // resolver for that package can be slow, and it has no Python 3.13 wheel.
   async function installOcr() {
@@ -3241,7 +3306,7 @@ export function apply(ctx, config) {
   }
 
   async function installAll() {
-    const before = await setupStatus()
+    let before = await setupStatus()
     const outputs = []
     const failed = []
     const runStep = async (key, task) => {
@@ -3252,8 +3317,10 @@ export function apply(ctx, config) {
       }
       return result
     }
-    if (!before.cli.ok) await runStep('视频引擎', () => installCli(false))
-    else if (before.cli.update_available) await runStep('视频引擎', () => installCli(true))
+    if (!before.cli.ok || before.cli.update_available) {
+      await runStep('视频引擎', () => installCli(before.cli.ok))
+      before = await setupStatus()
+    }
     if (!before.ffmpeg.ok && before.canInstall.ffmpeg) await runStep('FFmpeg', installFfmpeg)
     if (!before.browser.ok && before.canInstall.browser) await runStep('浏览器组件', installBrowser)
     if (before.ocr && before.ocr.supported && !before.ocr.ok && before.canInstall.ocr) {
@@ -3311,14 +3378,7 @@ export function apply(ctx, config) {
   }
 
   function saveManagedFfmpeg(ffmpeg, ffprobe, source) {
-    try {
-      fs.mkdirSync(path.dirname(managedToolsPath()), { recursive: true })
-      const tools = { ...readManagedTools(), ffmpeg, ffprobe: ffprobe || '', source, at: new Date().toISOString() }
-      fs.writeFileSync(managedToolsPath(), JSON.stringify(tools, null, 2), 'utf8')
-      return true
-    } catch {
-      return false
-    }
+    return updateManagedTools((tools) => ({ ...tools, ffmpeg, ffprobe: ffprobe || '', source, at: new Date().toISOString() }))
   }
 
   function winGetPackageRoot() {
@@ -3329,6 +3389,29 @@ export function apply(ctx, config) {
   async function installFfmpeg() {
     const before = await setupStatus()
     if (before.ffmpeg.ok) return { ok: true, already: true, output: '', status: before }
+    if (before.cli.ok) {
+      const result = await runCli(['models', 'install-ffmpeg', '--home', v2aHomePath(), '--json'], SETUP_INSTALL_TIMEOUT, null, process.env)
+      const output = (String(result.out || '') + '\n' + String(result.err || '')).trim().slice(-6000)
+      if (result.code === 0) {
+        const status = await setupStatus()
+        if (status.ffmpeg.ok) {
+          stopWorker()
+          return { ok: true, output, status }
+        }
+        return {
+          ok: false, output, status,
+          error: { code: 'E_FFMPEG_INSTALL', message: '音视频组件无法运行', remedy: '请检查 FFmpeg 配置后重试' },
+        }
+      }
+      const legacy = /(?:invalid choice|unrecognized arguments).*install-ffmpeg/i.test(output) ||
+        /invalid choice.*['"]models['"]/i.test(output)
+      if (!legacy) {
+        return {
+          ok: false, output, status: before,
+          error: { code: 'E_FFMPEG_INSTALL', message: '无法准备音视频组件', remedy: '请检查网络或 FFmpeg 配置后重试' },
+        }
+      }
+    }
     let r = null
     if (process.platform === 'win32') {
       // An FFmpeg can be installed but missing from this process's PATH (the app
@@ -3488,7 +3571,14 @@ export function apply(ctx, config) {
             const raw = readRawUiSettings()
             const clean = sanitizeUiSettings({ ...raw, ...incoming })
             const next = { ...raw }
-            for (const key of ['enabled', 'douyinSearch', 'cacheTtlMs', 'cacheExpire', 'cacheDays', 'cacheLimitEnabled', 'cacheLimitGb', 'processLimit', 'accentColor', 'cookiesPath']) {
+            for (const key of ['enabled', 'douyinSearch', 'searchPlatform', 'cacheTtlMs', 'cacheExpire', 'cacheDays', 'cacheLimitEnabled', 'cacheLimitGb', 'processLimit', 'accentColor', 'cookiesPath']) {
+              if (key === 'searchPlatform') {
+                if (key in incoming) {
+                  if (clean.searchPlatform) next.searchPlatform = clean.searchPlatform
+                  else delete next.searchPlatform
+                }
+                continue
+              }
               if (key in incoming || key in raw) next[key] = clean[key]
             }
             writeUiSettings(next)
@@ -3599,7 +3689,11 @@ export function apply(ctx, config) {
             let incoming = null
             try { incoming = JSON.parse(body || '{}') } catch { incoming = null }
             const action = String((incoming && incoming.action) || '')
-            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
+            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr', 'enable-asr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
+            if (action === 'enable-asr') {
+              const result = await installAsr()
+              return sendJson(res, result.ok ? 200 : 502, result)
+            }
             let argv
             if (action === 'select-ocr') {
               const configPath = String(incoming.ocr_config || '').trim()
@@ -3663,7 +3757,7 @@ export function apply(ctx, config) {
   // which is why the cards looked text-only. Fetch with the platform referer, cache
   // on disk, and serve from here. Only the platform CDNs are allowed (no SSRF).
   whenWebServer(ctx, 'cover proxy route', (webServer) => {
-    const ALLOWED = /(^|\.)(hdslb\.com|biliimg\.com|bilivideo\.com|douyinpic\.com|douyinstatic\.com|douyin\.com|iesdouyin\.com)$/i
+    const ALLOWED = /(^|\.)(hdslb\.com|biliimg\.com|bilivideo\.com|douyinpic\.com|douyinstatic\.com|douyin\.com|iesdouyin\.com|ytimg\.com|ggpht\.com)$/i
     webServer.register({
       kind: 'exact',
       path: '/api/video2agent/cover',
@@ -3696,7 +3790,9 @@ export function apply(ctx, config) {
                   // versa; send the referer of the platform the host belongs to.
                   Referer: /(^|\.)douyin(pic|static)?\.com$|(^|\.)iesdouyin\.com$/i.test(parsed.hostname)
                     ? 'https://www.douyin.com/'
-                    : 'https://www.bilibili.com/',
+                    : (/(^|\.)(ytimg|ggpht)\.com$/i.test(parsed.hostname)
+                        ? 'https://www.youtube.com/'
+                        : 'https://www.bilibili.com/'),
                   Accept: 'image/*',
                 },
                 timeout: 8000,
@@ -5366,8 +5462,8 @@ function guardWrite(req, res) {
         },
         scope: {
           type: 'string',
-          enum: ['all', 'bilibili', 'douyin', 'library', 'transcript', 'compare'],
-          description: 'find: configured default, bilibili, douyin (when requested), all, or library. read: transcript or compare. ingest with job_id and wait_ms: transcript for questions about what was said. If transcript_ready is true, read that video_id while visual analysis continues. Omit scope to wait for full analysis.',
+          enum: ['auto', 'all', 'youtube', 'bilibili', 'douyin', 'youtube_bilibili', 'library', 'transcript', 'compare'],
+          description: 'find: configured default, auto, youtube, bilibili, douyin (when requested), youtube_bilibili, all, or library. read: transcript or compare. ingest with job_id and wait_ms: transcript for questions about what was said. If transcript_ready is true, read that video_id while visual analysis continues. Omit scope to wait for full analysis.',
         },
         detail: {
           type: 'string',

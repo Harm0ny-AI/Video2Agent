@@ -11,6 +11,7 @@ from video2agent.caption_verify import _cached_model, text_similarity, verify_ca
 class _Cfg(dict):
     def __init__(self, derived_dir: Path):
         super().__init__(asr_device="cpu", asr_compute_type="int8", asr_cpu_threads=0)
+        self.home = derived_dir
         self.derived_dir = derived_dir
 
 
@@ -42,6 +43,8 @@ class CaptionAudioVerifyTest(unittest.TestCase):
             # concatenated sample; give each window its own ASR segment.
             asr_segments.append({"text": heard, "start_ms": 7_000})
         with patch("video2agent.caption_verify.whisper_cache_state", return_value={"cached": cached}), \
+             patch("video2agent.local_models.asr_runtime_available", return_value=True), \
+             patch("video2agent.cloud.asr_ready", return_value=False), \
              patch("video2agent.caption_verify.extract_audio_windows", side_effect=fake_extract), \
              patch("video2agent.caption_verify.transcribe_with_faster_whisper",
                    return_value=(asr_segments, "zh")):
@@ -142,6 +145,29 @@ class CaptionAudioVerifyTest(unittest.TestCase):
         )
         self.assertEqual(result["verdict"], "unknown")
         self.assertEqual(result["reason"], "no_cached_asr_model")
+
+    def test_no_recognition_route_skips_audio_extraction(self):
+        caption = "今天我们讲量化交易的基础知识，包括常见因子、回测方法和风险控制"
+        with patch("video2agent.local_models.asr_runtime_available", return_value=False), \
+             patch("video2agent.cloud.asr_ready", return_value=False), \
+             patch("video2agent.caption_verify.extract_audio_windows") as extract:
+            result = verify_caption_audio(self.video, _segments(caption), self.cfg, 70_000, caption_lang="zh")
+        self.assertEqual((result["verdict"], result["reason"]), ("unknown", "asr_unavailable"))
+        extract.assert_not_called()
+
+    def test_cloud_checks_both_windows_without_a_local_runtime(self):
+        caption = "今天我们讲量化交易的基础知识，包括常见因子、回测方法和风险控制"
+        with patch("video2agent.local_models.asr_runtime_available", return_value=False), \
+             patch("video2agent.cloud.asr_ready", return_value=True), \
+             patch("video2agent.caption_verify.extract_audio_windows") as extract, \
+             patch("video2agent.cloud.transcribe", return_value={
+                 "model": "cloud", "language": "zh", "segments": [{"text": caption, "start_ms": 0}],
+             }):
+            result = verify_caption_audio(self.video, _segments(caption), self.cfg, 70_000, caption_lang="zh")
+        self.assertEqual(result["verdict"], "verified")
+        self.assertEqual(result["model"], "cloud")
+        self.assertEqual(extract.call_count, 2)
+        self.assertTrue(all(len(call.args[2]) == 1 for call in extract.call_args_list))
 
     def test_translated_track_is_not_rejected(self):
         result = self._run(

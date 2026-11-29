@@ -1,10 +1,10 @@
 # dsh-video2agent
 
-[English README on GitHub](https://github.com/Harm0ny-AI/DSH-Video2Agent/blob/main/README.en.md) · **简体中文**
+[English README on GitHub](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.md) · **简体中文**
 
 **让 Agent 拥有视频检索和理解能力。**
 
-想要Agent获得视频检索和理解能力？欢迎选择Video2Agent！一键安装，让Agent获取顶尖视频理解能力，并获取网络视频作为信息源。读收藏夹、看长视频、多条对比，答案都能回原片核对（Video-MME 87.8%）；默认本地优先，云端识别与 B 站/抖音登录按需开启。
+在 DSH 中检索和分析 YouTube、B 站、抖音与本地视频。你可以读取收藏、查看长视频、比较多条视频，并通过时间码与原始画面核对答案。视频库默认保存在本机，云端识别和平台登录可按需开启。
 
 ![Video2Agent 功能概览](assets/marketplace-card.png)
 
@@ -21,23 +21,13 @@
 dsh plugin --profile web add dsh-video2agent
 ```
 
-安装后打开插件设置页的 **「环境检查」**，可查看缺失项并点击 **「一键安装缺少项」** 自动补齐所需组件（需要 Python 3.11+ 与 FFmpeg，可选语音/画面文字/浏览器登录组件）。
+核心安装轻量，仅需 Python 3.11 或更高版本。首次处理音视频时，Video2Agent 会按需自动安装 FFmpeg。
 
-若希望在命令行单独安装或排查环境，也可手动执行：
-
-```bash
-pip install video2agent          # 也支持 pipx install video2agent
-video2agent setup                # 安装 Skill 到 ~/.dsh/skills
-video2agent doctor               # 检查运行环境
-```
-
-- 本地画面文字识别为可选扩展（支持 Python 3.11/3.12）；核心检索、转写与证据取帧不依赖它，开启云端识别时也无需安装。
-- 浏览器扩展仅在需要抖音登录或读取账号列表时安装。
-- 云端密钥按系统安全保存：Windows 使用 DPAPI、macOS 使用系统钥匙串、Linux 保存在 `$VIDEO2AGENT_HOME/secrets/`，也可使用 `SILICONFLOW_API_KEY` 环境变量。支持所有 DSH 0.2.1 / 0.2.2 配置，纯终端环境同样可用 `video2agent` 工具与 `/video` 命令。
+本机语音识别、画面文字识别和抖音登录所需的浏览器组件均为可选项。需要时可在插件设置中一键启用本机语音识别，或在 **「环境检查」** 中一键安装画面文字识别和浏览器组件。本机画面文字识别支持 Python 3.11 和 3.12。
 
 - PyPI: <https://pypi.org/project/video2agent/>
 - npm: <https://www.npmjs.com/package/dsh-video2agent>
-- Releases: <https://github.com/Harm0ny-AI/DSH-Video2Agent/releases>
+- Releases: <https://github.com/Harm0ny-AI/Video2Agent/releases>
 
 ## 截图
 
@@ -64,28 +54,20 @@ video2agent doctor               # 检查运行环境
 ## 插件包含的能力
 
 - 注册 `video2agent` 工具与 `/video` 命令。
-- 输入框实时识别 B 站链接（`bilibili.com/video/BV…`、`av` 号、`b23.tv`、裸 BV 号）与抖音链接/整段分享口令，自动预览封面、标题与时长。
+- 输入框识别 YouTube、B 站和抖音视频链接，自动预览封面、标题与时长。也可选择本地视频进行分析。
+- **自动搜索（`auto`）**：中文查询优先搜索 B 站，英文查询优先搜索 YouTube。YouTube 无法连接时会尝试搜索 B 站。可在设置中更改默认搜索平台。
 - 会话内选片状态条：展示封面、标题、当前处理阶段，支持随时停止。
 - **跨视频检索**（默认范围）、**1–10 条批量对比**、**3×3 九宫格视觉速览**，以及带转写/画面文字的原帧证据。
-- 可选 B 站扫码登录，读取收藏夹、历史与文件夹并解锁 CC/AI 字幕；DSH 内置账号能力严格只读，整理文件夹需在命令行带 `--confirm` 执行。
-- 可选抖音登录，在任意会话读取自己的作品、收藏与喜欢列表；遇到平台风控会如实返回 `unavailable` 与原因。
+- 可选 B 站扫码登录，在 DSH 中查看收藏夹、历史、文件夹及 CC/AI 字幕。
+- 可选抖音登录，在任意会话查看自己的作品、收藏与喜欢列表。平台限制访问时会显示原因。
 - 默认本机处理；只有你明确请求的图文证据会进入当前对话模型，云端识别按设置页开关单独启用。
-
-## 清单声明
-
-`package.json` 声明：
-
-```json
-"dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web" } }
-```
-
-界面宿主服务为可选依赖，纯终端环境同样可正常加载 `video2agent` 工具与 `/video` 命令。
+- **兼容 MCP**：在 Cursor、VS Code 或其他 MCP 客户端中使用同一份本地视频库。接入步骤见 [MCP 快速接入](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.zh.md#mcp-快速接入)。
 
 ## 文档
 
-- [GitHub 仓库与完整说明](https://github.com/Harm0ny-AI/DSH-Video2Agent#readme)
-- [架构与设计约束](https://github.com/Harm0ny-AI/DSH-Video2Agent/blob/main/docs/ARCHITECTURE.md)
-- [基准方法与逐题结果](https://github.com/Harm0ny-AI/DSH-Video2Agent/blob/main/docs/BENCH-VIDEOMME.md)
-- [安全说明](https://github.com/Harm0ny-AI/DSH-Video2Agent/blob/main/SECURITY.md)
+- [GitHub 仓库与完整说明](https://github.com/Harm0ny-AI/Video2Agent#readme)
+- [架构与设计约束](https://github.com/Harm0ny-AI/Video2Agent/blob/main/docs/ARCHITECTURE.md)
+- [基准方法与逐题结果](https://github.com/Harm0ny-AI/Video2Agent/blob/main/docs/BENCH-VIDEOMME.md)
+- [安全说明](https://github.com/Harm0ny-AI/Video2Agent/blob/main/SECURITY.md)
 
 Apache-2.0.

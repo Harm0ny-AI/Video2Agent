@@ -158,11 +158,12 @@ class MissingFfmpegPathTests(unittest.TestCase):
         from video2agent import cloud
         empty = tempfile.mkdtemp(prefix="vp-empty-path-")
         try:
-            with patch.dict(os.environ, {"PATH": empty}, clear=False):
-                with patch.dict(os.environ, {}, clear=False):
-                    os.environ.pop("FFPROBE_BIN", None)
-                    with self.assertRaises(Video2AgentError) as ctx:
-                        cloud._duration(__import__("pathlib").Path("whatever.mp3"))
+            with (patch.dict(os.environ, {"PATH": empty, "VIDEO2AGENT_HOME": empty}, clear=True),
+                  patch("video2agent.util._managed_tool_path", return_value=None),
+                  patch("video2agent.util._winget_tool_path", return_value=None),
+                  patch("video2agent.ffmpeg_tools._platform_builds", return_value=())):
+                with self.assertRaises(Video2AgentError) as ctx:
+                    cloud._duration(__import__("pathlib").Path("whatever.mp3"))
             self.assertEqual(ctx.exception.code, "E_FFMPEG")
         finally:
             shutil.rmtree(empty, ignore_errors=True)

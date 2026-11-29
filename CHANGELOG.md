@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.0 (2026-11-30)
+
+- **Connect Video2Agent to any MCP-compatible AI client.** Run it locally as a
+  standard MCP server for Claude Desktop, Claude Code, Cursor, Windsurf, Cline,
+  Codex, or Cherry Studio—sharing the same local video library, cloud config,
+  and platform logins as the DSH plugin.
+- **Open bilingual Settings from MCP or `video2agent ui`.** The `open-settings`
+  prompt opens the page from a connected client. Use it to save cloud API keys
+  outside chat, manage models and sign-ins, adjust search and cache preferences,
+  and clear expired media.
+- **Install optional components from Settings.** Persistent `pip` and `uv tool`
+  installs support one-click setup for local speech, OCR, and the Douyin browser
+  component. Temporary `uvx` sessions show copyable install commands instead.
+- **Smaller core install.** Offline speech recognition is now an optional `[asr]`
+  extra. Visual and QR processing use pure Python and work without OpenCV.
+- **Automatic media setup.** Video2Agent prepares FFmpeg and FFprobe when needed,
+  including native builds for Apple Silicon Macs.
+- **Get answers from subtitles sooner.** MCP reads usable subtitles from video
+  links immediately and fetches the video automatically when you ask for frames
+  or visual evidence.
+- **First-class YouTube support.** Paste `youtube.com/watch`, `youtu.be`, Shorts,
+  or Live links (and search YouTube from CLI or MCP discovery) with smart
+  single-track subtitle selection, automatic fallback to speech transcription if
+  caption downloads are rate-limited, cleaner deduplicated auto-captions, and
+  cover previews inside DSH.
+- **Clearer cloud API copy in Settings.** Replaced casual wording in the
+  cloud-provider card with clear, concise labels.
+- **Smart default search routing (`auto`) and companion MCP Skill.** Video
+  discovery now defaults to automatic platform routing (Chinese queries go
+  straight to Bilibili without waiting on unreachable hosts; English queries try
+  YouTube with a fast fallback to Bilibili when unreachable), configurable via a
+  new **Default Search Platform** setting in both `video2agent ui` and DSH
+  Settings. Added a cross-client MCP Agent Skill (`video2agent setup --target
+  claude|codex|antigravity|all`) so MCP clients proactively trigger Video2Agent
+  tools.
+- **Visual answers and bounded frame attachments over MCP.** Video digests,
+  contact sheets, source-frame evidence, and Bilibili login QR codes arrive as
+  inline images alongside timecoded transcripts, while long un-tiled frame ranges
+  cap attached images to keep conversation context compact.
+
 ## 0.3.9 (2026-11-28)
 
 - **Find the relevant moment within a long shot.** Candidate previews use

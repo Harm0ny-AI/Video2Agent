@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import doctor, load_config, save_config
+from .config import doctor, doctor_next_step, load_config, save_config
 from .links import extract_bvid, extract_ref
 from .util import (
     Video2AgentError,
@@ -35,7 +35,7 @@ from .util import (
     spawn_detached,
 )
 
-# Video work needs numpy/Pillow/opencv and the ASR/OCR stack. Importing it at module
+# Video work needs NumPy, Pillow, and the optional ASR/OCR stack. Importing it at module
 # scope made `video2agent --version` and `video2agent doctor` die with ModuleNotFoundError
 # before they could report anything — a diagnostic command that cannot diagnose a
 # missing dependency. Those two commands must work with nothing installed.
@@ -545,11 +545,30 @@ def _make_parser() -> argparse.ArgumentParser:
     d = cmd("doctor", "Check ffmpeg, packages, disk, and permissions")
     d.add_argument("--save", action="store_true", help="Write default config")
 
-    stp = cmd("setup", "Install the Video2Agent Skill into DSH")
-    stp.add_argument("--project", action="store_true", help="Install into .dsh/skills instead of ~/.dsh/skills")
+    stp = cmd("setup", "Install the Video2Agent Skill into DSH, Antigravity, Codex, or Claude Code")
+    stp.add_argument(
+        "--target",
+        choices=["dsh", "antigravity", "codex", "claude", "all"],
+        default="dsh",
+        help="Target client to install the companion Skill for (default: dsh)",
+    )
+    stp.add_argument("--project", action="store_true", help="Install into the current project directory instead of your user home")
     stp.add_argument("--force", action="store_true")
     # Internal JSON-lines worker used by the DSH Host; hidden from normal help.
     sub.add_parser("__worker", help=argparse.SUPPRESS).set_defaults(command="__worker")
+
+    mc = cmd("mcp", "Start a local stdio MCP server for Claude, Cursor, Codex, and other MCP clients")
+    mc.add_argument("--print-config", action="store_true", help="Print ready-to-use MCP client JSON configuration and exit")
+
+    ui_cmd = sub.add_parser(
+        "ui",
+        aliases=["settings"],
+        parents=[common],
+        help="Open the local Video2Agent Settings Web UI in your browser",
+    )
+    ui_cmd.add_argument("--port", type=int, default=0, help="Bind port on 127.0.0.1 (default: random free port)")
+    ui_cmd.add_argument("--no-open", action="store_true", help="Print the local URL without opening a browser tab")
+    ui_cmd.add_argument("--lang", choices=["auto", "en", "zh"], default="auto", help="Preferred UI language")
 
     # QR login: the friendly way to give Video2Agent a Bilibili session, which is what
     # unlocks CC/AI subtitles. Cookies never leave the local jar.
@@ -560,10 +579,10 @@ def _make_parser() -> argparse.ArgumentParser:
     bag.add_argument("--status", action="store_true", help="Show whether a login is saved")
     bag.add_argument("--clear", action="store_true", help="Forget the saved login")
 
-    d = cmd("discover", "Find candidate videos on Bilibili or Douyin")
+    d = cmd("discover", "Find candidate videos across YouTube, Bilibili, and Douyin")
     d.add_argument("query")
-    d.add_argument("--platform", choices=["all", "bilibili", "douyin"], default="all",
-                   help="Search source (default all: Bilibili + Douyin)")
+    d.add_argument("--platform", choices=["auto", "all", "bilibili", "douyin", "youtube", "youtube_bilibili"], default="auto",
+                   help="Search source (default auto: uses query language + settings preference)")
     d.add_argument("--limit", type=int, default=8)
     d.add_argument("--no-covers", action="store_true")
     d.add_argument("--out", default=None, help="Save JSON result")
@@ -593,6 +612,7 @@ def _make_parser() -> argparse.ArgumentParser:
     i = cmd("ingest", "Download/index a local video or URL")
     i.add_argument("source")
     i.add_argument("--profile", choices=["auto", "fast", "standard", "deep", "source_only"], default="auto")
+    i.add_argument("--media", choices=["auto", "lazy", "full"], default="full")
     i.add_argument("--ocr-budget", type=int, default=None, help="Max OCR frames (6-240); overrides config")
     i.add_argument("--language", default=None)
     i.add_argument("--collection", default=None)
@@ -790,8 +810,8 @@ def _make_parser() -> argparse.ArgumentParser:
     dy.add_argument("--status-out", default=None, help="Write the login stage (verifying/qr/waiting) here")
     dy.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for the QR scan")
 
-    lm = cmd("models", "Inspect or download the local ASR model")
-    lm.add_argument("action", choices=["status", "select", "download", "uninstall", "select-ocr"])
+    lm = cmd("models", "Manage local ASR, OCR, and FFmpeg components")
+    lm.add_argument("action", choices=["status", "select", "download", "uninstall", "select-ocr", "install-ffmpeg"])
     lm.add_argument("--model", default=None, help="Preset name, HuggingFace model ID, or local CTranslate2 path")
     lm.add_argument("--ocr-config", default=None, help="Local RapidOCR YAML config; empty selects the built-in model")
 
@@ -803,6 +823,7 @@ def _make_parser() -> argparse.ArgumentParser:
 def _run_ingest(args: argparse.Namespace, cfg: Any) -> dict[str, Any]:
     options = {
         "profile": getattr(args, "profile", "standard"),
+        "media": getattr(args, "media", "full"),
         "ocr_budget": getattr(args, "ocr_budget", None),
         "language": getattr(args, "language", None),
         "collection": getattr(args, "collection", None),
@@ -861,6 +882,7 @@ def _run_job(job_id: str, cfg: Any) -> dict[str, Any]:
         result = analyze(
             cfg, source,
             profile=options.get("profile", "standard"),
+            media=options.get("media", "full"),
             language=options.get("language"),
             collection=options.get("collection"),
             force=bool(options.get("force", False)),
@@ -1405,15 +1427,20 @@ def _run_douyin(args: Any, cfg: Any) -> dict[str, Any]:
         raise Video2AgentError(
             "E_DOUYIN_USER",
             "缺少抖音主页参数",
-            "传 --url <https://www.douyin.com/user/MS4wLjAB...>，或先 douyin login 再用 douyin me。",
+            "请提供抖音主页链接，或打开设置页（video2agent ui）登录后查看自己的主页。",
         )
     return browser.profile(target, cookie_path=cookies if action == "me" else None)
 
 
 def _run_models(args: Any, cfg: Any) -> dict[str, Any]:
+    action = str(getattr(args, "action", "") or "")
+    if action == "install-ffmpeg":
+        from .ffmpeg_tools import require_media_tools
+
+        return {"ok": True, **require_media_tools(cfg.home)}
+
     from . import local_models
 
-    action = str(getattr(args, "action", "") or "")
     if action == "status":
         return local_models.status(cfg, getattr(args, "model", None))
     if action == "select":
@@ -1449,6 +1476,15 @@ def resolve_video_ref(cfg: Any, ref: str) -> str:
             )
             if row:
                 return str(row["id"])
+            ref = extract_ref(text)
+            if ref and ref.get("url") and ref["url"] != text:
+                row = db.one(
+                    "SELECT id FROM videos WHERE source_uri = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    [ref["url"]],
+                )
+                if row:
+                    return str(row["id"])
             match = re.search(r"(BV[0-9A-Za-z]{8,}|av\d+)", text)
             if match:
                 like = "%" + match.group(1) + "%"
@@ -1464,12 +1500,124 @@ def resolve_video_ref(cfg: Any, ref: str) -> str:
         pass
     return text
 
+def read_transcript(
+    cfg: Any,
+    video_id: str,
+    *,
+    start: str | None = None,
+    end: str | None = None,
+    max_chars: int = 12000,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Read timestamped transcript segments for a video within a char budget."""
+    start_ms = parse_time_ms(start) if start else None
+    end_ms = parse_time_ms(end) if end else None
+    with Database(cfg.db_path) as db:
+        db.conn.execute("BEGIN")
+        video = db.get_video(video_id)
+        caption_pending = bool(db.active_caption_job(video))
+        video = require_ready(video, video_id, allow_transcript=caption_pending)
+        if _stored_caption_mismatch(db, video):
+            source = video.get("source_uri") or video_id
+            raise Video2AgentError(
+                "E_CAPTION_CONTENT_MISMATCH",
+                "这条视频的字幕内容与标题不匹配，整条转写不可信。",
+                f"运行 video2agent ingest \"{source}\" --force 重新分析；会丢弃错字幕并回退 ASR。",
+            )
+        fitted = _fit_request_times(video, start_ms=start_ms, end_ms=end_ms)
+        start_ms, end_ms = fitted["start_ms"], fitted["end_ms"]
+        _require_in_range(video, start_ms=start_ms, end_ms=end_ms)
+        segs = db.get_segments(video_id, start_ms, end_ms, limit=10000)
+    warnings = [*(video.get("warnings") or []), CAPTION_READY_WARNING] if caption_pending else []
+    if fitted["unit_fixed"]:
+        warnings.append({
+            "code": "TIME_UNIT_FIXED",
+            "message": f"参数看起来是按毫秒传的，已按 {fitted['clamped_ms']} ms 读取",
+            "severity": "info",
+            "remedy": "纯数字按秒解析；毫秒写 1234ms 或 00:01:23.456。",
+        })
+    if fitted["clamped_end"]:
+        media_end = int(video.get("duration_ms") or 0)
+        warnings.append({
+            "code": "RANGE_CLAMPED",
+            "message": f"请求的结尾超出媒体 0.1–2 秒，已截到 {format_timecode(media_end)}",
+            "severity": "info",
+            "remedy": None,
+        })
+    if start_ms is not None and not segs:
+        media_end = int(video.get("duration_ms") or 0)
+        warnings.append({
+            "code": "TRANSCRIPT_EMPTY_RANGE",
+            "message": f"{format_timecode(start_ms)} 之后没有语音内容（媒体到 {format_timecode(media_end)}）",
+            "severity": "info",
+            "remedy": "换一个范围内的起点，或确认该段是无声/纯画面。",
+        })
+    if compact:
+        lines: list[str] = []
+        chars = 0
+        next_start: int | None = None
+        for s in segs:
+            line = f"{format_timecode(s['start_ms'], millis=False)} {s['text']}"
+            if lines and chars + len(line) + 1 > max_chars:
+                next_start = s["start_ms"]
+                break
+            lines.append(line)
+            chars += len(line) + 1
+        return {
+            "ok": True,
+            "video_id": video_id,
+            "format": "compact",
+            "lines": lines,
+            "chars": chars,
+            "segments": len(segs),
+            "truncated": next_start is not None,
+            "next_start_ms": next_start,
+            "warnings": warnings,
+        }
+    out = []
+    chars = 0
+    next_start = None
+    for s in segs:
+        if chars + len(s["text"]) > max_chars and out:
+            next_start = s["start_ms"]
+            break
+        out.append(s)
+        chars += len(s["text"])
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "segments": out,
+        "chars": chars,
+        "truncated": next_start is not None,
+        "next_start_ms": next_start,
+        "warnings": warnings,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _make_parser().parse_args(argv)
     if args.command == "__worker":
         from .worker import serve
 
         return serve()
+    if args.command == "mcp":
+        from .mcp_server import mcp_client_config
+        from .mcp_server import serve as serve_mcp
+
+        if getattr(args, "print_config", False):
+            print(json_dumps({"uvx": mcp_client_config(use_uvx=True), "cli": mcp_client_config(use_uvx=False)}, indent=2))
+            return 0
+        return serve_mcp(home=getattr(args, "home", None), cookies=getattr(args, "cookies", None))
+    if args.command in ("ui", "settings"):
+        from .web_ui import serve_ui
+
+        cfg = load_config(getattr(args, "home", None), _cookie_overrides(args))
+        return serve_ui(
+            cfg,
+            port=int(getattr(args, "port", 0) or 0),
+            open_browser=not bool(getattr(args, "no_open", False)),
+            lang=getattr(args, "lang", "auto"),
+        )
     as_json = bool(getattr(args, "json", False))
     try:
         cfg = load_config(getattr(args, "home", None), _cookie_overrides(args))
@@ -1491,23 +1639,7 @@ def main(argv: list[str] | None = None) -> int:
                 })
             if args.save:
                 save_config(cfg)
-            checks = {str(c.get("name")): c for c in result.get("checks", [])}
-            failed_required = [c for c in result.get("checks", []) if c.get("required") and not c.get("ok")]
-            cached = checks.get("asr_model_cached")
-            rapid = checks.get("rapidocr")
-            if failed_required:
-                # A required failure blocks everything else; name the fix, not the check.
-                next_step = "先修：" + str(failed_required[0].get("remedy") or failed_required[0].get("detail") or "")
-            elif cached is not None and not cached.get("ok"):
-                next_step = (
-                    "现在还不能转写没有字幕的视频：先运行 "
-                    f"video2agent models download --model {cfg.get('asr_model') or 'small'}（约 464MB），"
-                    "或在设置里连接云端 ASR。"
-                )
-            elif rapid is not None and not rapid.get("ok"):
-                next_step = "能转写，但读不了画面文字：pip install \"video2agent[ocr]\" 后重试（本地 OCR 需要 Python 3.11/3.12）。"
-            else:
-                next_step = "可以开始：video2agent ingest <本地文件或链接>。"
+            next_step = doctor_next_step(result["checks"])
             result["next_step"] = next_step
             _emit(result, as_json)
             if not as_json:
@@ -1521,12 +1653,17 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(getattr(args, "video_ids", None), list) and args.video_ids:
             args.video_ids = [resolve_video_ref(cfg, v) for v in args.video_ids]
         if args.command == "setup":
-            from .setup import setup_dsh
+            from .setup import setup_skills
 
-            data = setup_dsh(project=args.project, force=args.force)
+            data = setup_skills(
+                target=str(getattr(args, "target", "dsh") or "dsh"),
+                project=args.project,
+                force=args.force,
+            )
             _emit(data, as_json)
             if not as_json:
-                print(f"skill: {data['skill_path']}")
+                for item in data.get("installed") or [{"target": data.get("target"), "skill_path": data.get("skill_path")}]:
+                    print(f"[{item['target']}] skill: {item['skill_path']}")
                 print(data["next"])
             return 0
         if args.command == "biliauth":
@@ -1572,11 +1709,31 @@ def main(argv: list[str] | None = None) -> int:
             _emit(data, as_json)
             return 0
         if args.command == "discover":
-            if args.platform == "douyin":
+            if args.platform == "auto":
+                from .discover import discover_auto
+
+                data = discover_auto(args.query, cfg, limit=args.limit, covers=not args.no_covers,
+                                     uploader=args.uploader, after=args.after, before=args.before)
+            elif args.platform == "youtube_bilibili":
+                from .discover import discover_youtube_bilibili
+                from .ui_settings import read_ui_settings
+
+                prefs = read_ui_settings(cfg)
+                data = discover_youtube_bilibili(
+                    args.query, cfg, limit=args.limit, covers=not args.no_covers,
+                    uploader=args.uploader, after=args.after, before=args.before,
+                    include_douyin=bool(prefs.get("douyinSearch")),
+                )
+            elif args.platform == "douyin":
                 from .douyin_search import discover_douyin
 
                 data = discover_douyin(args.query, cfg, limit=args.limit, covers=not args.no_covers,
                                        uploader=args.uploader, after=args.after, before=args.before)
+            elif args.platform == "youtube":
+                from .discover import discover_youtube
+
+                data = discover_youtube(args.query, cfg, limit=args.limit, covers=not args.no_covers,
+                                        uploader=args.uploader, after=args.after, before=args.before)
             elif args.platform == "bilibili":
                 from .discover import discover_bilibili
 
@@ -1735,90 +1892,14 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[{w.get('code')}] {w.get('message')}")
             return 0
         if args.command == "transcript":
-            start = parse_time_ms(args.start) if args.start else None
-            end = parse_time_ms(args.end) if args.end else None
-            with Database(cfg.db_path) as db:
-                db.conn.execute("BEGIN")
-                video = db.get_video(args.video_id)
-                caption_pending = bool(db.active_caption_job(video))
-                video = require_ready(video, args.video_id, allow_transcript=caption_pending)
-                if _stored_caption_mismatch(db, video):
-                    source = video.get("source_uri") or args.video_id
-                    raise Video2AgentError(
-                        "E_CAPTION_CONTENT_MISMATCH",
-                        "这条视频的字幕内容与标题不匹配，整条转写不可信。",
-                        f"运行 video2agent ingest \"{source}\" --force 重新分析；会丢弃错字幕并回退 ASR。",
-                    )
-                fitted = _fit_request_times(video, start_ms=start, end_ms=end)
-                start, end = fitted["start_ms"], fitted["end_ms"]
-                _require_in_range(video, start_ms=start, end_ms=end)
-                segs = db.get_segments(args.video_id, start, end, limit=10000)
-            warnings = [*(video.get("warnings") or []), CAPTION_READY_WARNING] if caption_pending else []
-            if fitted["unit_fixed"]:
-                warnings.append({
-                    "code": "TIME_UNIT_FIXED",
-                    "message": f"参数看起来是按毫秒传的，已按 {fitted['clamped_ms']} ms 读取",
-                    "severity": "info",
-                    "remedy": "纯数字按秒解析；毫秒写 1234ms 或 00:01:23.456。",
-                })
-            if fitted["clamped_end"]:
-                media_end = int(video.get("duration_ms") or 0)
-                warnings.append({
-                    "code": "RANGE_CLAMPED",
-                    "message": f"请求的结尾超出媒体 0.1–2 秒，已截到 {format_timecode(media_end)}",
-                    "severity": "info",
-                    "remedy": None,
-                })
-
-            if start is not None and not segs:
-                media_end = int(video.get("duration_ms") or 0)
-                warnings.append({
-                    "code": "TRANSCRIPT_EMPTY_RANGE",
-                    "message": f"{format_timecode(start)} 之后没有语音内容（媒体到 {format_timecode(media_end)}）",
-                    "severity": "info",
-                    "remedy": "换一个范围内的起点，或确认该段是无声/纯画面。",
-                })
-            if args.compact or (as_json and not args.full):
-                # One line per segment, and the budget applies to what is actually
-                # emitted. Counting only the spoken text let a 11-minute transcript
-                # serialize to 118KB while still claiming `truncated: false`.
-                lines: list[str] = []
-                chars = 0
-                next_start: int | None = None
-                for s in segs:
-                    # Full HH:MM:SS, because the Skill tells the model to cite that form
-                    # and copying "0:12" back out would violate it.
-                    line = f"{format_timecode(s['start_ms'], millis=False)} {s['text']}"
-                    if lines and chars + len(line) + 1 > args.max_chars:
-                        next_start = s["start_ms"]
-                        break
-                    lines.append(line)
-                    chars += len(line) + 1
-                data = {
-                    "ok": True,
-                    "video_id": args.video_id,
-                    "format": "compact",
-                    "lines": lines,
-                    "chars": chars,
-                    "segments": len(segs),
-                    "truncated": next_start is not None,
-                    "next_start_ms": next_start,
-                    "warnings": warnings,
-                }
-            else:
-                out = []
-                chars = 0
-                next_start = None
-                for s in segs:
-                    if chars + len(s["text"]) > args.max_chars and out:
-                        next_start = s["start_ms"]
-                        break
-                    out.append(s)
-                    chars += len(s["text"])
-                data = {"ok": True, "video_id": args.video_id, "segments": out,
-                        "chars": chars,
-                        "truncated": next_start is not None, "next_start_ms": next_start,
-                        "warnings": warnings}
+            data = read_transcript(
+                cfg,
+                args.video_id,
+                start=args.start,
+                end=args.end,
+                max_chars=args.max_chars,
+                compact=bool(args.compact or (as_json and not args.full)),
+            )
             if as_json:
                 _emit(data, True)
             elif args.compact:

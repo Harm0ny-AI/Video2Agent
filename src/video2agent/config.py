@@ -11,7 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .util import ensure_dir, human_bytes, install_hint, which
+from .ffmpeg_tools import inspect_tools
+from .util import ensure_dir, human_bytes, which
+
+ASR_SETTINGS_HINT = "请打开设置页（video2agent ui），连接云端识别，或启用本地识别并下载模型。"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "asr_model": "small",
@@ -160,6 +163,9 @@ def disk_usage(path: Path) -> dict[str, int]:
 
 
 def doctor(cfg: Config | None = None) -> dict[str, Any]:
+    from . import cloud
+    from .local_models import asr_runtime_available
+
     cfg = cfg or load_config()
     checks: list[dict[str, Any]] = []
 
@@ -173,22 +179,15 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 - optional package
         browser_version = ""
     add("browser", package_available("playwright"), ("playwright " + browser_version) if browser_version else "python package", 'pip install "video2agent[browser]"（抖音登录/账号读取）', required=False)
-    for tool in ("ffmpeg", "ffprobe"):
-        env_key = "FFMPEG_BIN" if tool == "ffmpeg" else "FFPROBE_BIN"
-        override = os.environ.get(env_key)
-        if override:
-            exists = Path(override).is_file()
-            add(tool, exists, override if exists else f"{env_key} 指向不存在的文件：{override}",
-                None if exists else install_hint(tool))
-            continue
-        p = which(tool)
-        add(tool, bool(p), p or "not found", install_hint(tool))
+    for tool, check in inspect_tools(home=cfg.home).items():
+        add(tool, **check)
     ytdlp = which("yt-dlp")
     add("yt-dlp", bool(ytdlp), ytdlp or "not found", "pip install yt-dlp", required=False)
     add("yt_dlp_python", package_available("yt_dlp"), "python package", "pip install yt-dlp", required=False)
-    add("faster_whisper", package_available("faster_whisper"), "python package", "pip install faster-whisper", required=False)
+    asr_runtime = asr_runtime_available()
+    add("faster_whisper", asr_runtime, "本地语音识别已启用" if asr_runtime else "尚未启用本地语音识别",
+        "请打开设置页（video2agent ui）启用本地识别。", required=False)
     add("rapidocr", package_available("rapidocr") or package_available("rapidocr_onnxruntime"), "python package", "pip install \"video2agent[ocr]\"", required=False)
-    add("opencv", package_available("cv2"), "python package", "pip install opencv-python-headless", required=False)
     add("numpy", package_available("numpy"), "python package", "pip install numpy", required=False)
     add("pillow", package_available("PIL"), "python package", "pip install Pillow", required=False)
     du = disk_usage(cfg.home)
@@ -203,7 +202,10 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
         "For a shared machine, set allowed_roots in config.json before exposing the CLI to untrusted prompts.",
         required=False,
     )
-    add("asr_model", True, str(cfg.get("asr_model")), "Download from Settings → Video2Agent, or run `video2agent models download`.", required=False)
+    cloud_asr = cloud.asr_ready(cfg)
+    add("cloud_asr", cloud_asr, "已配置云端语音识别" if cloud_asr else "尚未配置云端语音识别",
+        "请打开设置页（video2agent ui）连接云端识别。", required=False)
+    add("asr_model", True, str(cfg.get("asr_model")), "请在设置页（video2agent ui）选择本地语音模型。", required=False)
     # "small" being configured says nothing about whether it is on disk. The
     # pipeline no longer downloads it implicitly; the user must choose it in
     # Settings or run the models command.
@@ -217,8 +219,8 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
             # green and the first silent video then had no transcript.
             bool(cache["cached"]),
             f"{cache['model']}: " + (f"{human_bytes(cache['bytes'])} at {cache['path']}" if cache["cached"]
-                                     else f"尚未下载（约 464MB，需要时下载到 {cache['path']}）"),
-            f"运行 video2agent models download --model {cache['model']}（约 464MB），或在 DSH 设置 → Video2Agent 里连接云端 ASR。",
+                                     else "尚未下载"),
+            "请打开设置页（video2agent ui）下载本地语音模型，或连接云端识别。",
             required=False,
         )
     except Exception:  # noqa: BLE001 - doctor must never fail on an optional probe
@@ -232,9 +234,8 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
         add(
             "bilibili_login",
             True,
-            ("登录 cookie 已配置；优先使用 UP 主/AI 字幕" if logged_in
-             else f"匿名（{cookie_file.name if cookie_file else 'no cookies'}）；B 站字幕不可见，会回退 ASR"),
-            None if logged_in else "导出 B 站 cookies（Netscape 格式）并设置 cookies_file 或 --cookies，即可优先使用字幕。",
+            "已登录 B 站，可优先使用公开视频字幕。" if logged_in else "尚未登录 B 站，可以先分析公开视频。",
+            None if logged_in else "请打开设置页（video2agent ui）登录 B 站，以读取更多字幕。",
             required=False,
         )
     except Exception:  # noqa: BLE001 - doctor must never fail on an optional hint
@@ -268,11 +269,13 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
                     # doctor says "alignment ok" while the transcript is useless.
                     full = db.get_video(video["id"])
                     metrics = (full.get("meta") or {}).get("analysis_metrics") or {} if full else {}
-                    if metrics.get("transcript_source") == "caption":
+                    if (
+                        metrics.get("transcript_source") == "caption"
+                        and str((full or {}).get("platform") or "").lower() != "youtube"
+                    ):
                         from .captions import caption_content_mismatch, caption_track_trusted
-                        # The same trust policy as the read gate: a WBI track is
-                        # authoritative for identity, so doctor must not tell the user
-                        # to re-ingest a track the pipeline would re-accept unchanged.
+                        # The same trust policy as the read gate: an authoritative
+                        # platform track is trusted for identity.
                         if not caption_track_trusted(metrics.get("caption_track")):
                             segs = db.get_segments(video["id"], limit=120)
                             meta = (full or {}).get("meta") or {}
@@ -300,4 +303,17 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
         "python": {"version": sys.version.split()[0], "executable": sys.executable},
         "home": str(cfg.home),
         "disk": du,
+        "next_step": doctor_next_step(checks),
     }
+
+
+def doctor_next_step(checks: list[dict[str, Any]]) -> str:
+    """Suggest the next setup action based on the available recognition routes."""
+    by_name = {check["name"]: check for check in checks}
+    failed = next((check for check in checks if check["required"] and not check["ok"]), None)
+    if failed:
+        return str(failed.get("remedy") or failed["detail"])
+    local_ready = all(by_name.get(name, {}).get("ok") for name in ("faster_whisper", "asr_model_cached"))
+    if not local_ready and not by_name.get("cloud_asr", {}).get("ok"):
+        return ASR_SETTINGS_HINT
+    return "语音识别已就绪，可以开始分析视频。其他选项可在设置页（video2agent ui）调整。"

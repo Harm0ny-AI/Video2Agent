@@ -18,6 +18,8 @@ class ManagedToolPathTest(unittest.TestCase):
             ffprobe = bin_dir / "ffprobe.exe"
             ffmpeg.write_bytes(b"")
             ffprobe.write_bytes(b"")
+            ffmpeg.chmod(0o755)
+            ffprobe.chmod(0o755)
             tools = root / "tools" / "ffmpeg.json"
             tools.parent.mkdir()
             tools.write_text(json.dumps({"ffmpeg": str(ffmpeg), "ffprobe": str(ffprobe)}), encoding="utf-8")

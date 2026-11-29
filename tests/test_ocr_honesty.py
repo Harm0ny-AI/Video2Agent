@@ -710,7 +710,7 @@ class DoctorHonestyTests(unittest.TestCase):
                 result = doctor(cfg)
             check = next(c for c in result["checks"] if c["name"] == "asr_model_cached")
             self.assertFalse(check["ok"], "a configured but missing model is not ready")
-            self.assertIn("video2agent models download", check["remedy"])
+            self.assertIn("video2agent ui", check["remedy"])
     def test_doctor_prints_a_next_step(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -721,7 +721,7 @@ class DoctorHonestyTests(unittest.TestCase):
             data = json.loads(buf.getvalue())
             self.assertIn("next_step", data)
             if data.get("required_ok"):
-                self.assertIn("video2agent models download", data["next_step"])
+                self.assertIn("video2agent ui", data["next_step"])
 
 
 class DoctorAlignmentTests(_HomeCase):

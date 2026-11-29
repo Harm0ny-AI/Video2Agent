@@ -3,14 +3,14 @@
 Duration and metadata gates catch a caption track from another video. They do not
 catch a same-video track whose lines were written as a joke: the words are in the
 right language and fit the timeline, but they are not what the speaker says. This
-module samples two short audio windows and compares what a small local ASR model
-hears with the caption lines covering those windows.
+module samples two short audio windows and compares recognized speech with the
+caption lines covering those windows.
 
 It is deliberately conservative and cheap:
   * only called for non-AI caption tracks by the pipeline (human WBI included);
-  * two 8s windows, concatenated into one sample;
-  * only an already-cached model is used, never a fresh download;
-  * no speech / no cached model / language mismatch => "unknown", keep captions.
+  * two 8s windows;
+  * use an already-cached small model or enabled cloud recognition;
+  * unavailable recognition, no speech or language mismatch keeps captions.
 """
 
 from __future__ import annotations
@@ -21,9 +21,11 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from . import cloud, local_models
 from .config import Config
 from .media import extract_audio_windows
 from .text import to_simplified, transcribe_with_faster_whisper, whisper_cache_state
+from .util import Video2AgentError
 
 MIN_DURATION_MS = 60_000
 WINDOW_MS = 8_000
@@ -164,6 +166,33 @@ def _cached_model(cfg: Config) -> str | None:
     return None
 
 
+def _cloud_samples(
+    video_path: str | Path, sample: Path, windows: list[tuple[int, int]], cfg: Config,
+) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    """Transcribe each window separately, including with text-only providers."""
+    segments: list[dict[str, Any]] = []
+    offset = 0
+    detected = None
+    model = None
+    for window in windows:
+        extract_audio_windows(video_path, sample, [window], audio_index=0, home=cfg.home)
+        try:
+            response = cloud.transcribe(cfg, sample)
+        except Video2AgentError as exc:
+            if exc.code != "E_CLOUD_ASR_EMPTY":
+                raise
+        else:
+            model = model or response.get("model")
+            detected = detected or response.get("language")
+            segments.extend(
+                {**segment, "start_ms": int(segment.get("start_ms") or 0) + offset}
+                for segment in response.get("segments") or []
+                if 0 <= int(segment.get("start_ms") or 0) < window[1]
+            )
+        offset += window[1]
+    return segments, detected, model
+
+
 def _verify_caption_audio(
     video_path: str | Path,
     segments: list[dict[str, Any]],
@@ -204,29 +233,32 @@ def _verify_caption_audio(
     if len(_compact(caption_all)) < MIN_TEXT_CHARS:
         result["reason"] = "caption_too_short"
         return result
-    model = _cached_model(cfg)
-    if not model:
-        result["reason"] = "no_cached_asr_model"
+    runtime = local_models.asr_runtime_available()
+    model = _cached_model(cfg) if runtime else None
+    if not model and not cloud.asr_ready(cfg):
+        result["reason"] = "no_cached_asr_model" if runtime else "asr_unavailable"
         return result
-    result["model"] = model
     sample = Path(temp_dir or Path(cfg.derived_dir) / "caption-check") / "caption_check.wav"
     try:
-        extract_audio_windows(video_path, sample, windows, audio_index=0)
-    except Exception as e:  # noqa: BLE001 - a failed sample must not reject a caption
-        result["reason"] = "audio_unavailable"
-        result["detail"] = str(e)[:160]
-        return result
-    try:
-        asr_segments, detected = transcribe_with_faster_whisper(
-            sample,
-            model_size=model,
-            device=str(cfg.get("asr_device") or "auto"),
-            compute_type=str(cfg.get("asr_compute_type") or "int8"),
-            language=None,
-            beam_size=1,
-            word_timestamps=False,
-            cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
-        )
+        if model:
+            result["model"] = model
+            try:
+                extract_audio_windows(video_path, sample, windows, audio_index=0, home=cfg.home)
+            except Exception as e:  # noqa: BLE001
+                result["reason"] = "audio_unavailable"
+                result["detail"] = str(e)[:160]
+                return result
+            asr_segments, detected = transcribe_with_faster_whisper(
+                sample,
+                model_size=model,
+                device=str(cfg.get("asr_device") or "auto"),
+                compute_type=str(cfg.get("asr_compute_type") or "int8"),
+                beam_size=1,
+                cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
+                local_files_only=True,
+            )
+        else:
+            asr_segments, detected, result["model"] = _cloud_samples(video_path, sample, windows, cfg)
     except Exception as e:  # noqa: BLE001 - do not turn a trust check into an ingest failure
         result["reason"] = "asr_failed"
         result["detail"] = str(e)[:160]
