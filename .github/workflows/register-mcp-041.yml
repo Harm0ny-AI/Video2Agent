@@ -1,0 +1,26 @@
+name: Register Video2Agent 0.4.1 in Official MCP Registry
+
+on:
+  push:
+    branches: [codex/register-mcp-041]
+    paths: [.github/workflows/register-mcp-041.yml]
+
+permissions:
+  id-token: write
+
+jobs:
+  register:
+    if: github.repository == 'Harm0ny-AI/Video2Agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Register the verified 0.4.1 manifest
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o server.json https://raw.githubusercontent.com/Harm0ny-AI/Video2Agent/732bf1bd248bd1a5eb70958d335f28d746f592cf/server.json
+          printf '%s  %s\n' b98dc61a52db774dffe9501b8ad1e11197bab6fcf296575b23b2b6cca72976f2 server.json | sha256sum -c -
+          curl -fsSL --retry 3 -o mcp-publisher.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.21/mcp-publisher_linux_amd64.tar.gz
+          printf '%s  %s\n' ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59 mcp-publisher.tar.gz | sha256sum -c -
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json
