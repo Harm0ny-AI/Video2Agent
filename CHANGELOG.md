@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (2026-11-30)
+
+- Add the PyPI package metadata required to list Video2Agent in the Official MCP Registry.
+
 ## 0.4.0 (2026-11-30)
 
 - **Connect Video2Agent to any MCP-compatible AI client.** Run it locally as a

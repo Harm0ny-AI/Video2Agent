@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.4.0"
+version = "0.4.1"
 description = "Want your agent to search & understand videos? Choose Video2Agent! One-click install turns online & local videos into an agent source (Video-MME 87.8%). Local-first; optional login/cloud."
 readme = "README.md"
 requires-python = ">=3.11"
