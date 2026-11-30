@@ -698,7 +698,8 @@ class McpStdioE2ETests(unittest.TestCase):
                 with Image.open(io.BytesIO(base64.b64decode(digest_imgs[0]["data"]))) as im:
                     self.assertGreater(im.width, 100)
                 digest_text = next(c for c in digest_resp["result"]["content"] if c["type"] == "text")["text"]
-                self.assertNotIn(str(home_dir), digest_text)
+                for path in {home_dir, home_dir.resolve()}:
+                    self.assertNotIn(json.dumps(str(path), ensure_ascii=False)[1:-1], digest_text)
 
                 # 4. Multi-timestamp frames with sheet=True
                 send({

@@ -127,7 +127,7 @@ class FfmpegToolsTests(unittest.TestCase):
         self.assertEqual(paths["ffmpeg"], explicit)
         self.assertEqual(json.loads(self.record.read_text()), {"ffprobe": paths["ffprobe"]})
         location = Path(tools.ffmpeg_location_for_ytdlp(self.home))
-        self.assertIn(self.home / "tools/ytdlp-bin", location.parents)
+        self.assertIn(self.home.resolve() / "tools/ytdlp-bin", location.parents)
         for name in tools.TOOLS:
             self.assertEqual((location / tools._binary_name(name)).read_bytes(), Path(paths[name]).read_bytes())
 
@@ -300,20 +300,15 @@ class FfmpegToolsTests(unittest.TestCase):
 
     def test_web_install_prepares_the_current_home(self):
         controller = web_ui._UiController(config.load_config(self.home), "test")
-        completed = threading.Event()
-
-        def prepare(home):
-            self.assertEqual(home, self.home)
-            completed.set()
-
-        with patch.object(tools, "require_media_tools", side_effect=prepare) as install:
+        with patch.object(tools, "require_media_tools") as install:
             self.assertTrue(controller.start_install("ffmpeg")["started"])
-            self.assertTrue(completed.wait(4))
-        deadline = time.monotonic() + 4
-        while controller.install_task_state()["running"] and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(controller.install_task_state()["ok"])
-        install.assert_called_once_with(self.home)
+            deadline = time.monotonic() + 4
+            while controller.install_task_state()["running"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            task = controller.install_task_state()
+            self.assertFalse(task["running"], "FFmpeg installation did not finish")
+            self.assertTrue(task["ok"], task["error"])
+        install.assert_called_once_with(self.home.resolve())
 
 
 if __name__ == "__main__":
