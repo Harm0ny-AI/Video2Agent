@@ -3,28 +3,30 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero-brand.png" alt="Video2Agent — 本地优先的视频检索与原帧核对 MCP 工具，支持 B 站、抖音、YouTube 与本地视频" width="100%">
+  <img src="docs/assets/hero-brand.png" alt="Video2Agent — 让任意 AI Agent 拥有视频检索与原帧核对能力，支持 MCP、DSH 插件与 CLI" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/Harm0ny-AI/Video2Agent/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Harm0ny-AI/Video2Agent/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://pypi.org/project/video2agent/"><img alt="PyPI" src="https://img.shields.io/pypi/v/video2agent?color=38bdf8&label=PyPI"></a>
-  <a href="https://registry.modelcontextprotocol.io/v0/servers?search=video2agent"><img alt="Official MCP Registry" src="https://img.shields.io/badge/MCP_Registry-official-10b981"></a>
+  <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=video2agent"><img alt="Official MCP Registry" src="https://img.shields.io/badge/MCP_Registry-official-10b981"></a>
+  <a href="https://github.com/topics/dsh-plugin"><img alt="DSH Plugin" src="https://img.shields.io/badge/DSH-native_plugin-111111"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-6ee7b7"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab">
 </p>
 
-<h1 align="center">盘活吃灰收藏夹，让 AI 真正看懂长视频。</h1>
+<h1 align="center">让任意 AI Agent 拥有视频检索与原帧核对能力。</h1>
 
 <p align="center">
-  本地优先的视频检索与取证 <b>MCP 服务</b>，支持 <b>B 站、抖音、YouTube 与本地视频/录屏</b>。接入 <b>Claude Code / Cursor / Codex / VS Code / Cherry Studio</b> 或原生 <b>DSH 插件</b>后，先秒读字幕建立本地库，1–10 条教程横向对比共识与分歧，需要确认 PPT/图表细节时再按时间码拉回原片帧核对——比直接喂视频帧省 <b>~99% tokens</b>，核心仅 ~24 MB、不需要显卡或 Docker。
+  <b>本地优先的视频检索与取证引擎</b>，支持 <b>B 站、抖音、YouTube 与本地视频/录屏</b>。既可通过标准 <b>MCP 服务</b>接入 Claude Code、Cursor、Codex、VS Code、Windsurf、Cline、Cherry Studio、Antigravity 及任意 MCP 客户端，也提供原生 <b>DSH 插件</b>与 <b>CLI</b>。看长视频、盘活吃灰收藏夹、1–10 条教程横向对比、排查本地录屏，先秒读字幕与文字索引，按需拉回原片帧核对（省 <b>~99% tokens</b>，核心仅 <b>~24 MB</b>，免显卡与 Docker）。
 </p>
 
 <p align="center">
-  <a href="#快速上手">30 秒上手</a> ·
+  <a href="#快速上手">30 秒上手 (MCP)</a> ·
   <a href="#为什么选择-video2agent">为什么选它</a> ·
   <a href="#实测数据与诚实边界">实测数据</a> ·
   <a href="#核心能力">核心能力</a> ·
+  <a href="#原生-dsh-插件与命令行">DSH 插件与 CLI</a> ·
   <a href="#工作原理">工作原理</a> ·
   <a href="#文档">文档</a>
 </p>
@@ -37,9 +39,9 @@
 
 ---
 
-<h2 id="快速上手">30 秒上手（提供 <code>uvx</code> 与 <code>pip</code> 双路径）</h2>
+<h2 id="快速上手">快速上手：MCP 服务（30 秒 · 提供 <code>uvx</code> 与 <code>pip</code> 双路径）</h2>
 
-核心包仅 **~24 MB**，不捆绑显卡驱动或重型视觉库；首次需要处理音视频时自动准备 FFmpeg。
+核心包仅 **~24 MB**（Python 3.11+，不绑显卡或 Docker），首次需要处理音视频时自动准备 FFmpeg。所有客户端共享 `~/.video2agent` 本地视频库。
 
 **一键接入：**
 [在 Cursor 中安装](https://cursor.com/install-mcp?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ%3D%3D)（[直链](cursor://anysphere.cursor-deeplink/mcp/install?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ==)） · [在 VS Code 中安装](https://insiders.vscode.dev/redirect/mcp/install?name=video2agent&config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22video2agent%22%2C%22mcp%22%5D%7D)
@@ -51,7 +53,7 @@
 claude mcp add video2agent -- uvx video2agent mcp
 ```
 
-或把以下配置粘贴到 `.cursor/mcp.json`、`claude_desktop_config.json` 或 Cherry Studio 等客户端：
+或把以下配置粘贴到 `.cursor/mcp.json`、`claude_desktop_config.json`、Cherry Studio 或任意 MCP 客户端：
 
 ```json
 {
@@ -90,14 +92,15 @@ claude mcp add video2agent -- video2agent mcp
 - *“翻一下我 B 站/抖音收藏夹里关于这个主题的视频，哪几条最值得看？”*
 - *“把这 4 条教程横向对比一下：共识是什么、哪里说法打架，标出各自的时间点。”*
 - *“这条 1 小时技术分享里，第 14 分钟那张架构对比表具体写了什么数字？”*
+- *“帮我看下这条本地 `.mp4` UI 录屏，定位画面抖动出现在哪一秒。”*
 
 > 第一条视频跑通了？点个 ⭐ 能让更多开发者找到它。
 
 <details>
-<summary><b>进阶按需开启：主动触发 Skill、本地可视化设置页、离线识别与 DSH 插件</b></summary>
+<summary><b>进阶按需开启：主动触发 Skill、本地可视化设置页、离线识别与平台登录</b></summary>
 
 #### 1. 安装配套 Skill，让 Agent 看到链接就主动调用
-部分 MCP 客户端默认懒加载工具列表。运行以下命令安装配套 Skill，让 **Claude Code、Codex、Antigravity 和 DSH** 在你贴出 B 站/抖音/YouTube 链接或提视频问题时自动触发 Video2Agent：
+部分 MCP 客户端默认懒加载工具列表。运行以下命令安装配套 Skill，让 **Claude Code、Codex、Antigravity 和 DSH** 在你贴出视频链接或提视频类问题时主动触发 Video2Agent：
 
 ```bash
 video2agent setup --target all        # 或指定 claude / codex / antigravity / dsh
@@ -119,25 +122,6 @@ video2agent ui
 - **云端可选：** 支持任意兼容 OpenAI 接口的语音/OCR 服务（内置 SiliconFlow 预设），只在明确请求识别时发送对应片段。
 - **平台登录可选：** YouTube 和本地视频无需登录；B 站扫码登录解锁官方 CC/AI 字幕与只读收藏夹/历史；抖音登录（`pip install "video2agent[browser]"`）读取自己的作品、收藏与喜欢列表。
 
-#### 4. 原生 DSH 插件与源码安装
-
-```bash
-# 原生 DSH 插件（与 MCP / CLI 共享 ~/.video2agent 本地视频库）
-dsh plugin --profile web add dsh-video2agent
-```
-
-```bash
-# 从源码开发安装
-git clone https://github.com/Harm0ny-AI/Video2Agent.git
-cd Video2Agent
-python -m venv .venv
-# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install -e .
-video2agent doctor
-video2agent ingest "https://youtu.be/jNQXAC9IVRw"
-video2agent search "elephants"
-```
-
 </details>
 
 ---
@@ -149,11 +133,12 @@ video2agent search "elephants"
 | 对比维度 | 纯文字字幕总结 | 直接喂帧/单图插件 | **Video2Agent** |
 | :--- | :---: | :---: | :---: |
 | **覆盖平台** | 多为单条链接 | 多为本地或单条 | **B 站 + 抖音 + YouTube + 本地视频/录屏** |
+| **Agent 生态** | 单一网页/应用 | 单一插件 | **任意 MCP 客户端 + 原生 DSH 插件 + CLI** |
 | **吃灰收藏与多条对比** | 不支持 | 不支持 | **读 B 站/抖音收藏夹 + 1–10 条批量对比共识与分歧** |
 | **原片画面核对** | 看不到图表/PPT | 无跨视频全文检索 | **先搜文字与时间码，按需取精确原帧 + 同帧文字** |
 | **Token 成本** | 仅文字 | 按次看图消耗极高 | **本地优先入库，省 ~99% tokens** |
 | **诚实与可靠性** | 容易编造画面细节 | 长片常静默空结果 | **失败明确提示，未读画面如实标未知，时间码对齐原帧** |
-| **部署门槛** | 云端受限 | 常需 Docker / 显卡 | **~24 MB 轻核，纯 CPU 可跑，全端 MCP + DSH 互通** |
+| **部署门槛** | 云端受限 | 常需 Docker / 显卡 | **~24 MB 轻核，纯 CPU 可跑，全端共享本地库** |
 
 ---
 
@@ -187,6 +172,39 @@ video2agent search "elephants"
 
 ### 4. 准确到帧，不装懂
 对人工字幕做音频一致性抽检，错配时自动回退语音转写；引用画面时图与文字严格来自同一帧；未读区域与越界时间码一律如实说明。
+
+---
+
+<h2 id="原生-dsh-插件与命令行">原生 DSH 插件与命令行</h2>
+
+除了接入任意标准 MCP 客户端，Video2Agent 还提供 **DeepSeek Harness (DSH) 一等原生插件**（`dsh-video2agent`，已上架 [DSH 插件市场](https://awesome-dsh-plugin.com/p/Harm0ny-AI/DSH-Video2Agent--packages-dsh-video2agent/)）和独立命令行 **CLI**，各端共享同一份 `~/.video2agent` 本地视频库与登录态。
+
+- **DSH 原生增强体验：** 输入框粘贴链接自动识别并预览封面/标题/时长、会话内实时处理进度状态条、1–10 条视频批量队列、`/video` 快捷命令，以及设置页一键环境体检与 B 站/抖音登录卡片。
+
+```bash
+# 安装原生 DSH 插件
+dsh plugin --profile web add dsh-video2agent
+
+# 或直接使用 CLI 与内置设置页
+pip install video2agent
+video2agent ui
+video2agent ingest "https://youtu.be/jNQXAC9IVRw"
+video2agent search "elephants"
+```
+
+<details>
+<summary><b>从源码开发安装</b></summary>
+
+```bash
+git clone https://github.com/Harm0ny-AI/Video2Agent.git
+cd Video2Agent
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -e .
+video2agent doctor
+```
+
+</details>
 
 ---
 
