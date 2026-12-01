@@ -276,6 +276,11 @@ class WebUiServerTests(unittest.TestCase):
             self.assertEqual(r_bad_comp.status_code, 400)
             self.assertEqual(r_bad_comp.json()["error"]["code"], "E_INSTALL_COMPONENT")
 
+            # 8. Settings HTML includes repository links in the footer
+            r_html = requests.get(handle.url, timeout=5)
+            self.assertEqual(r_html.status_code, 200)
+            self.assertIn("https://github.com/Harm0ny-AI/Video2Agent", r_html.text)
+
 
 if __name__ == "__main__":
     unittest.main()

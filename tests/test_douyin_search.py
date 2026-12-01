@@ -59,15 +59,26 @@ class DouyinSearchTest(unittest.TestCase):
         # an empty list and search_nil_info.search_nil_type="verify_check". The
         # old code called that NO_RESULTS, so a real block looked like a harmless
         # empty search.
-        with patch("video2agent.browser.search_videos", side_effect=Video2AgentError("E_DOUYIN_VERIFY", "需要验证", "稍后重试")), \
+        handoff_error = Video2AgentError("E_DOUYIN_VERIFY", "验证窗口已关闭", "重新发起搜索。")
+        with patch("video2agent.browser.search_videos", side_effect=handoff_error), \
                 self.assertRaises(Video2AgentError) as ctx:
             self._search_with_body({
                 "status_code": 0,
                 "data": [],
                 "search_nil_info": {"search_nil_type": "verify_check", "search_nil_item": "verify_check"},
             })
-        self.assertEqual(ctx.exception.code, "E_DOUYIN_VERIFY")
-        self.assertIn("人机验证", ctx.exception.message)
+        self.assertIs(ctx.exception, handoff_error)
+
+    def test_http_risk_preserves_handoff_error(self):
+        handoff_error = Video2AgentError("E_DOUYIN_VERIFY", "验证窗口已关闭", "重新发起搜索。")
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(Path(td))
+            with patch("video2agent.douyin_search._cookies", return_value=("s=1", {"UIFID": "u"})), \
+                    patch("video2agent.douyin_search.requests.get", return_value=MagicMock(status_code=403)), \
+                    patch("video2agent.browser.search_videos", side_effect=handoff_error), \
+                    self.assertRaises(Video2AgentError) as ctx:
+                discover_douyin("蓝莓", cfg)
+        self.assertIs(ctx.exception, handoff_error)
 
     def test_a_genuinely_empty_search_stays_no_results(self):
         result = self._search_with_body({

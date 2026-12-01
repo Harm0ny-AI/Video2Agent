@@ -1,7 +1,9 @@
+import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from video2agent import browser
 from video2agent.util import Video2AgentError
@@ -180,15 +182,123 @@ class BrowserTargetTests(unittest.TestCase):
 
 
 class BrowserHandoffTests(unittest.TestCase):
-    def test_waits_for_user_and_returns_candidates(self):
-        class Page:
-            def wait_for_timeout(self, ms):
-                pass
+    def setUp(self):
+        self.now = 0.0
+        self.page = Mock()
+        self.page.locator.return_value.first.is_visible.return_value = False
+        self.page.wait_for_timeout.side_effect = self.advance
+        self.instance = Mock()
+        self.context = self.instance.new_context.return_value
+        self.context.new_page.return_value = self.page
+        self.context.cookies.return_value = []
+        self.enterContext(patch.multiple(
+            browser, _playwright=Mock(return_value=nullcontext), _launch=Mock(return_value=self.instance),
+        ))
+        self.enterContext(patch.object(browser.time, "monotonic", side_effect=lambda: self.now))
+        self.enterContext(patch.object(browser.random, "randint", return_value=1))
+        self.store = Path(self.enterContext(tempfile.TemporaryDirectory())) / "cookies" / "douyin.txt"
 
-        candidate = {"video_id": "1"}
-        calls = iter([[],[candidate], [candidate]])
-        result = browser._wait_for_handoff(Page(), lambda: next(calls), lambda: True, 2)
-        self.assertEqual(result, [candidate])
+    def advance(self, ms):
+        self.now += ms / 1000
+
+    def search(self, *, body=None, rows=(), responses=()):
+        if not self.store.exists():
+            browser._write_netscape([], self.store)
+        self.page.locator.return_value.evaluate.side_effect = lambda *args, **kwargs: {
+            "text": body(self.now) if body else "",
+            "rows": rows(self.now) if callable(rows) else rows if self.now >= 1 else [],
+        }
+        pending = iter(responses)
+        self.page.on.side_effect = lambda event, callback: setattr(self, "receive", callback)
+
+        def advance(ms):
+            self.advance(ms)
+            response = next(pending, None)
+            if response:
+                self.receive(Mock(url=response.url, response=Mock(return_value=response)))
+
+        self.page.wait_for_timeout.side_effect = advance
+        return browser.search_videos("蓝莓", cookie_path=self.store, wait_ms=0)
+
+    @staticmethod
+    def response(payload):
+        return Mock(url="https://www.douyin.com/aweme/v1/web/general/search/single/",
+                    text=Mock(return_value=json.dumps(payload)))
+
+    def test_single_api_batch_survives_grace_period_and_is_read_once(self):
+        verify = self.response({"search_nil_info": {"search_nil_type": "verify_check"}})
+        result = self.response({"data": [{"aweme_info": {"aweme_id": "1", "desc": "蓝莓"}}]})
+        candidates = self.search(responses=[verify, result])
+        self.assertEqual([c["video_id"] for c in candidates], ["1"])
+        verify.text.assert_called_once()
+        result.text.assert_called_once()
+        self.instance.close.assert_called_once()
+
+    def test_cleared_challenge_returns_dom_cards_and_persists_cookies(self):
+        browser._write_netscape([
+            {"name": "sessionid", "value": "login", "domain": ".douyin.com", "httpOnly": True},
+            {"name": "verify", "value": "old", "domain": ".douyin.com"},
+        ], self.store)
+        self.context.cookies.return_value = [
+            {"name": "verify", "value": "new", "domain": ".douyin.com"},
+            {"name": "extra", "value": "new", "domain": "www.douyin.com"},
+            {"name": "other", "value": "ignored", "domain": "example.com"},
+        ]
+        candidates = self.search(
+            body=lambda now: "拖动滑块" if now < 1 else "",
+            rows=[{"id": "2", "cardText": "蓝莓\n@作者"}],
+        )
+        self.assertEqual([c["video_id"] for c in candidates], ["2"])
+        self.assertLess(self.now, 3)
+        self.instance.close.assert_called_once()
+        self.assertEqual({c["name"]: c["value"] for c in browser._read_netscape(self.store)},
+                         {"sessionid": "login", "verify": "new", "extra": "new"})
+        self.assertIn("#HttpOnly_.douyin.com", self.store.read_text(encoding="utf-8"))
+
+    def test_cleared_challenge_returns_confirmed_empty(self):
+        verify = self.response({"search_nil_info": {"search_nil_type": "verify_check"}})
+        empty = self.response({"status_code": 0, "search_nil_info": {"search_nil_type": "no_result"}})
+        self.assertEqual(self.search(responses=[verify, empty]), [])
+        self.assertLess(self.now, 3)
+        self.instance.close.assert_called_once()
+
+    def test_api_challenge_waits_for_delayed_verification_to_render(self):
+        verify = self.response({"search_nil_info": {"search_nil_type": "verify_check"}})
+        candidates = self.search(
+            responses=[verify],
+            body=lambda now: "拖动滑块" if 4 <= now < 5 else "",
+            rows=lambda now: [{"id": "2", "cardText": "蓝莓\n@作者"}] if now >= 5 else [],
+        )
+        self.assertEqual([c["video_id"] for c in candidates], ["2"])
+        self.assertGreaterEqual(self.now, 5)
+
+    def test_search_does_not_restore_cookies_after_logout(self):
+        original = [{"name": "sessionid", "value": "old", "domain": ".douyin.com"}]
+        browser._save_search_cookies(self.store, original, [
+            {"name": "verify", "value": "new", "domain": ".douyin.com"},
+        ])
+        self.assertFalse(self.store.exists())
+
+    def test_cleared_challenge_without_results_ends_after_grace(self):
+        with self.assertRaises(Video2AgentError) as ctx:
+            self.search(body=lambda now: "拖动滑块" if now < 1 else "")
+        self.assertEqual(ctx.exception.code, "E_DOUYIN_SEARCH")
+        self.assertLess(self.now, 5)
+        self.instance.close.assert_called_once()
+
+    def test_qr_login_reopens_modal_once_after_verification(self):
+        self.context.cookies.side_effect = [[], [], [], [
+            {"name": "sessionid", "value": "login", "domain": ".douyin.com"},
+        ]]
+        click = self.page.get_by_text.return_value.first.click
+        click_times = []
+        click.side_effect = lambda **kwargs: click_times.append(self.now)
+        self.page.inner_text.side_effect = ["拖动滑块", "", ""]
+        self.page.locator.return_value.evaluate.return_value = None
+        result = browser.qr_login(self.store, self.store.with_suffix(".png"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(click_times, [2.0, 5.5])
+        self.assertLess(self.now, 15)
 
     def test_closed_window_is_a_clear_verify_error(self):
         class Page:
@@ -196,17 +306,13 @@ class BrowserHandoffTests(unittest.TestCase):
                 raise RuntimeError("Target page, context or browser has been closed")
 
         with self.assertRaises(Video2AgentError) as ctx:
-            browser._wait_for_handoff(Page(), lambda: [], lambda: True, 5)
+            browser._wait_for_handoff(Page(), lambda: [], lambda _: (True, [], False), 5)
         self.assertEqual(ctx.exception.code, "E_DOUYIN_VERIFY")
         self.assertIn("窗口已关闭", ctx.exception.message)
 
     def test_timeout_is_a_clear_verify_error(self):
-        class Page:
-            def wait_for_timeout(self, ms):
-                pass
-
         with self.assertRaises(Video2AgentError) as ctx:
-            browser._wait_for_handoff(Page(), lambda: [], lambda: True, 1)
+            browser._wait_for_handoff(self.page, lambda: [], lambda _: (True, [], False), 1)
         self.assertEqual(ctx.exception.code, "E_DOUYIN_VERIFY")
         self.assertIn("没有完成", ctx.exception.message)
 

@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -189,9 +191,16 @@ def _read_netscape(path: Path) -> list[dict[str, Any]]:
         if len(parts) < 7:
             continue
         domain, _flag, pathv, secure, expires, name, value = parts[:7]
+        try:
+            expiry = float(expires or 0)
+        except ValueError:
+            continue
+        if not math.isfinite(expiry):
+            continue
         cookies.append({
-            "name": name, "value": value, "domain": domain.lstrip("#HttpOnly_"),
-            "path": pathv or "/", "expires": float(expires or 0), "secure": secure.upper() == "TRUE",
+            "name": name, "value": value, "domain": domain.removeprefix("#HttpOnly_"),
+            "path": pathv or "/", "expires": expiry, "secure": secure.upper() == "TRUE",
+            "httpOnly": domain.startswith("#HttpOnly_"),
         })
     return cookies
 
@@ -208,16 +217,46 @@ def _write_netscape(cookies: list[dict[str, Any]], path: Path) -> Path:
             "TRUE" if domain.startswith(".") else "FALSE",
             str(cookie.get("path") or "/"),
             "TRUE" if cookie.get("secure") else "FALSE",
-            str(int(cookie.get("expires") or 0)),
+            str(max(0, int(cookie.get("expires") or 0))),
             str(cookie.get("name") or ""),
             str(cookie.get("value") or ""),
         ]))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = Path(handle.name)
     try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+        with handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
+
+
+def _save_search_cookies(store: Path, original: list[dict[str, Any]], cookies: list[dict[str, Any]]) -> None:
+    def key(cookie: dict[str, Any]) -> tuple[str, str, str]:
+        return cookie["domain"], cookie.get("path") or "/", cookie["name"]
+
+    def state(cookie: dict[str, Any]) -> tuple[str, float, bool, bool]:
+        return (cookie["value"], max(0, int(cookie.get("expires") or 0)),
+                bool(cookie.get("secure")), bool(cookie.get("httpOnly")))
+
+    # Leave cookies that the browser did not change as they are on disk.
+    previous = {key(cookie): state(cookie) for cookie in original}
+    merged = {key(cookie): cookie for cookie in _read_netscape(store)}
+    current = {entry: state(cookie) for entry, cookie in merged.items()}
+    if ({entry: value for entry, value in previous.items() if entry[2] in _LOGIN_COOKIES}
+            != {entry: value for entry, value in current.items() if entry[2] in _LOGIN_COOKIES}):
+        return  # The account was changed or signed out while the browser was open.
+    changed = False
+    for cookie in cookies:
+        domain = cookie["domain"].lstrip(".").lower()
+        entry = key(cookie)
+        if (cookie.get("value") and (domain == "douyin.com" or domain.endswith(".douyin.com"))
+                and current.get(entry) == previous.get(entry) and current.get(entry) != state(cookie)):
+            merged[entry] = cookie
+            changed = True
+    if changed:
+        _write_netscape(list(merged.values()), store)
 
 
 _PROFILE_HOSTS = ("douyin.com", "www.douyin.com", "m.douyin.com",
@@ -424,31 +463,50 @@ def _is_closed_browser_error(exc: Exception) -> bool:
     return "targetclosed" in name or "target page" in text or "has been closed" in text or "context or browser" in text
 
 
-def _wait_for_handoff(page: Any, collect: Any, page_has_verify: Any, timeout_s: int) -> list[dict[str, Any]]:
+def _remaining_ms(deadline: float, cap: int) -> int:
+    return min(cap, max(1, int((deadline - time.monotonic()) * 1000)))
+
+
+def _wait_for_handoff(page: Any, collect: Any, probe: Any, timeout_s: int,
+                      *, challenge_visible: bool = False) -> list[dict[str, Any]]:
     """Wait for a human to finish the browser check, then return parsed cards."""
     deadline = time.monotonic() + max(1, int(timeout_s))
-    while time.monotonic() < deadline:
-        try:
-            page.wait_for_timeout(2000)
-        except Exception as exc:
-            if _is_closed_browser_error(exc):
-                raise Video2AgentError(
-                    "E_DOUYIN_VERIFY",
-                    "验证窗口已关闭，这次搜索没有完成",
-                    "重新发起搜索，并在打开的 Chrome 窗口完成验证。",
-                ) from exc
-            raise
-        candidates = collect()
-        if candidates:
-            page.wait_for_timeout(1500)
-            candidates = collect()
-            return candidates
-        if not page_has_verify():
-            # The page may still be loading the post-verification response.
-            page.wait_for_timeout(3000)
+    cleared_deadline = None
+    try:
+        while time.monotonic() < deadline:
+            budget = min(deadline, cleared_deadline or deadline)
+            page.wait_for_timeout(_remaining_ms(budget, 250))
             candidates = collect()
             if candidates:
+                if time.monotonic() < budget:
+                    page.wait_for_timeout(_remaining_ms(budget, 1500))
+                    candidates.extend(collect())
                 return candidates
+            if time.monotonic() >= deadline:
+                break
+            verifying, cards, empty = probe(budget)
+            if verifying is False:
+                if cards or empty:
+                    return cards
+                if challenge_visible and cleared_deadline is None:
+                    cleared_deadline = min(deadline, time.monotonic() + 3)
+            elif verifying:
+                challenge_visible = True
+                cleared_deadline = None
+            if cleared_deadline is not None and time.monotonic() >= cleared_deadline:
+                raise Video2AgentError(
+                    "E_DOUYIN_SEARCH",
+                    "抖音验证已完成，但没有加载出搜索结果",
+                    "重新发起搜索，或稍后重试。",
+                )
+    except Exception as exc:
+        if _is_closed_browser_error(exc):
+            raise Video2AgentError(
+                "E_DOUYIN_VERIFY",
+                "验证窗口已关闭，这次搜索没有完成",
+                "重新发起搜索，并在打开的 Chrome 窗口完成验证。",
+            ) from exc
+        raise
     raise Video2AgentError(
         "E_DOUYIN_VERIFY",
         "抖音搜索需要人机验证，但这次没有完成",
@@ -476,17 +534,22 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
     sync_playwright = _playwright()
     url = "https://www.douyin.com/search/" + quote(str(query)) + "?type=video"
     responses: list[Any] = []
-    candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     verify_seen = False
+    api_empty = False
+
+    def queue_response(request: Any) -> None:
+        if "/general/search/" in request.url:
+            response = request.response()
+            if response is not None:
+                responses.append(response)
 
     def collect() -> list[dict[str, Any]]:
-        nonlocal verify_seen
+        nonlocal responses, verify_seen, api_empty
         found: list[dict[str, Any]] = []
-        for response in responses:
+        pending, responses = responses, []
+        for response in pending:
             try:
-                if "/general/search/" not in response.url:
-                    continue
                 text = response.text()
             except Exception:
                 continue
@@ -500,9 +563,14 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
             if not isinstance(data, dict):
                 continue
             nil = data.get("search_nil_info") or {}
-            if str(nil.get("search_nil_type") or nil.get("search_nil_item") or "") == "verify_check":
+            nil_type = nil.get("search_nil_type") or nil.get("search_nil_item")
+            items = data.get("data") or []
+            if nil_type == "verify_check":
                 verify_seen = True
-            for item in data.get("data") or []:
+                api_empty = False
+            elif data.get("status_code") in (0, None):
+                api_empty = not items and nil_type == "no_result"
+            for item in items:
                 if not isinstance(item, dict):
                     continue
                 candidate = _api_candidate(item.get("aweme_info") or item)
@@ -510,13 +578,6 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
                     seen.add(candidate["video_id"])
                     found.append(candidate)
         return found
-
-    def page_has_verify() -> bool:
-        try:
-            body = page.inner_text("body")
-            return any(marker in body for marker in _VERIFY_MARKERS) or "验证码中间页" in page.title()
-        except Exception:
-            return False
 
     with sync_playwright() as playwright:
         browser_instance = _launch(playwright, headless=False)
@@ -529,15 +590,22 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
                 context.add_cookies([{
                     "name": c["name"], "value": c["value"], "domain": c["domain"],
                     "path": c["path"], "expires": c["expires"] or -1, "secure": c["secure"],
+                    "httpOnly": c["httpOnly"],
                 } for c in cookies])
             page = context.new_page()
-            page.on("response", lambda response: responses.append(response) if "/general/search/" in response.url else None)
+            # Read response bodies only after the page has finished receiving them.
+            page.on("requestfinished", queue_response)
             # Use the main Douyin search route. Do not start from /jingxuan:
             # that is the "抖音精选" PC shell, not the main-site search the user asked for.
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(wait_ms + random.randint(0, 700))
             candidates = collect()
-            if not candidates and (verify_seen or page_has_verify()):
+            if not candidates:
+                verifying, cards, _ = _search_dom(page, time.monotonic() + 0.5)
+                if not verify_seen and verifying is False:
+                    return cards[:max(1, int(limit))]
+                if not verify_seen and verifying is None:
+                    raise Video2AgentError("E_DOUYIN_SEARCH", "抖音搜索页面没有加载完成", "稍后重新发起搜索。")
                 # Hand the verification to the user in a normal, visible window.
                 # No click, drag, OCR or solver code is used here.
                 try:
@@ -550,19 +618,29 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
                     })
                 except Exception:
                     pass
-                candidates = _wait_for_handoff(page, collect, page_has_verify, verify_timeout_s)
-                if not candidates:
-                    raise Video2AgentError(
-                        "E_DOUYIN_VERIFY",
-                        "抖音搜索需要人机验证，但这次没有完成",
-                        "请在打开的 Chrome 窗口完成验证后重试；不会自动绕过验证。",
-                    )
-            if not candidates:
-                # Last-resort DOM parse for pages that render links directly.
-                rows = page.evaluate(r"""() => {
+                def probe(deadline: float) -> tuple[bool | None, list[dict[str, Any]], bool]:
+                    verifying, cards, empty = _search_dom(page, deadline)
+                    return verifying, cards, empty or api_empty
+
+                candidates = _wait_for_handoff(
+                    page, collect, probe, verify_timeout_s, challenge_visible=bool(verifying),
+                )
+                verify_seen = True
+            if verify_seen:
+                _save_search_cookies(store, cookies, context.cookies())
+        finally:
+            browser_instance.close()
+    return candidates[:max(1, int(limit))]
+
+
+def _search_dom(page: Any, deadline: float) -> tuple[bool | None, list[dict[str, Any]], bool]:
+    try:
+        snapshot = page.locator("body").evaluate(r"""(body, verifySelector) => {
+                  const verifying = [...body.querySelectorAll(verifySelector)].some(el =>
+                    el.getClientRects().length && getComputedStyle(el).visibility === 'visible');
                   const rows = [];
                   const seen = new Set();
-                  for (const a of document.querySelectorAll('a[href*="/video/"]')) {
+                  for (const a of body.querySelectorAll('a[href*="/video/"]')) {
                     const m = (a.href || '').match(/\/video\/(\d+)/);
                     if (!m || seen.has(m[1])) continue;
                     seen.add(m[1]);
@@ -574,18 +652,19 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
                     });
                     if (rows.length >= 100) break;
                   }
-                  return rows;
-                }""")
-                for row in rows if isinstance(rows, list) else []:
-                    if not isinstance(row, dict):
-                        continue
-                    candidate = _search_card(row)
-                    if candidate and candidate["video_id"] not in seen:
-                        seen.add(candidate["video_id"])
-                        candidates.append(candidate)
-        finally:
-            browser_instance.close()
-    return candidates[:max(1, int(limit))]
+                  return { rows, verifying, text: body.innerText, title: document.title };
+                }""", ", ".join(_VERIFY_SELECTORS), timeout=_remaining_ms(deadline, 500))
+    except Exception as exc:
+        if _is_closed_browser_error(exc):
+            raise
+        return None, [], False
+    text = snapshot["text"]
+    if (snapshot.get("verifying") or "验证码中间页" in snapshot.get("title", "")
+            or _is_verification(page, text, deadline)):
+        return True, [], False
+    cards = [card for row in snapshot["rows"] if (card := _search_card(row))]
+    empty = any(marker in text for marker in ("没有找到相关结果", "未找到相关结果", "暂无搜索结果"))
+    return False, cards, empty
 
 
 
@@ -1062,21 +1141,22 @@ def _page_frames(page: Any) -> list[Any]:
     return [page] + [frame for frame in frames if frame is not page]
 
 
-def _is_verification(page: Any) -> bool:
+def _is_verification(page: Any, text: str, deadline: float) -> bool:
     """Detect the slider/captcha wall in page text, frames or the rendered DOM."""
+    if _looks_like_verification(text):
+        return True
     for frame in _page_frames(page):
+        if time.monotonic() >= deadline:
+            break
         try:
-            if _looks_like_verification(frame.inner_text("body")):
+            if frame is not page and _looks_like_verification(
+                frame.inner_text("body", timeout=_remaining_ms(deadline, 250))
+            ):
+                return True
+            if frame.locator(", ".join(f"{selector}:visible" for selector in _VERIFY_SELECTORS)).first.is_visible():
                 return True
         except Exception:  # noqa: BLE001 - frame may be mid-navigation
-            pass
-        for selector in _VERIFY_SELECTORS:
-            try:
-                locator = frame.locator(selector).first
-                if locator.count() and locator.is_visible():
-                    return True
-            except Exception:  # noqa: BLE001
-                continue
+            continue
     return False
 
 
@@ -1091,21 +1171,23 @@ def _square_qr_box(box: dict[str, Any] | None) -> bool:
     return 0.72 <= width / height <= 1.38
 
 
-def _capture_qr(page: Any, qr: Path) -> bool:
+def _capture_qr(page: Any, qr: Path, deadline: float) -> bool:
     """Screenshot only a real, square-ish QR element (never a banner or video)."""
 
     def shot(item: Any) -> bool:
         try:
-            if not item.count() or not item.is_visible():
+            if time.monotonic() >= deadline or not item.is_visible():
                 return False
-            if not _square_qr_box(item.bounding_box()):
+            if not _square_qr_box(item.bounding_box(timeout=_remaining_ms(deadline, 500))):
                 return False
-            item.screenshot(path=str(qr))
+            item.screenshot(path=str(qr), timeout=_remaining_ms(deadline, 1000))
             return True
         except Exception:  # noqa: BLE001
             return False
 
     for frame in _page_frames(page):
+        if time.monotonic() >= deadline:
+            break
         for selector in _QR_SELECTORS:
             try:
                 items = frame.locator(selector)
@@ -1134,12 +1216,13 @@ def _capture_qr(page: Any, qr: Path) -> bool:
     return False
 
 
-def _qr_signature(page: Any) -> str:
-    """Cheap fingerprint of the visible QR element (no screenshot)."""
+def _qr_signature(page: Any, deadline: float) -> str | None:
+    """Fingerprint the visible QR, or return None when the login modal is absent."""
     try:
-        return str(page.evaluate(r"""() => {
-          const modal = document.querySelector('[class*=douyin_login]')
-          if (!modal) return ''
+        return page.locator("body").evaluate(r"""body => {
+          const modal = [...body.querySelectorAll('[class*=douyin_login]')].find(el =>
+            el.getClientRects().length && getComputedStyle(el).visibility === 'visible')
+          if (!modal) return null
           for (const el of modal.querySelectorAll('img,canvas')) {
             const r = el.getBoundingClientRect()
             const w = Math.round(r.width), h = Math.round(r.height)
@@ -1148,7 +1231,7 @@ def _qr_signature(page: Any) -> str:
             return 'canvas:' + w + 'x' + h + ':' + (el.className || '')
           }
           return ''
-        }"""))
+        }""", timeout=_remaining_ms(deadline, 500))
     except Exception:  # noqa: BLE001
         return ""
 
@@ -1162,17 +1245,19 @@ def _page_text(page: Any, timeout_ms: int | None = None) -> str:
         return ""
 
 
-def _click_qr_refresh(page: Any) -> bool:
+def _click_qr_refresh(page: Any, deadline: float) -> bool:
     try:
         modal = page.locator("[class*=douyin_login]").first
         root = modal if modal.count() else page
     except Exception:  # noqa: BLE001
         root = page
     for label in ("点击刷新", "刷新", "重新获取"):
+        if time.monotonic() >= deadline:
+            break
         try:
             locator = root.get_by_text(label, exact=True).first
             if locator.count() and locator.is_visible():
-                locator.click(timeout=2000)
+                locator.click(timeout=_remaining_ms(deadline, 2000))
                 return True
         except Exception:  # noqa: BLE001
             continue
@@ -1191,18 +1276,25 @@ def _qr_login_attempt(store: Path, qr: Path, *, deadline: float, mode: str,
                 user_agent=_BROWSER_UA,
             )
             page = context.new_page()
-            page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(2000)
-            try:
-                page.get_by_text("登录", exact=True).first.click(timeout=4000)
-            except Exception:  # noqa: BLE001 - the modal may already be open
-                pass
-            page.wait_for_timeout(1500)
+
+            def open_login() -> bool:
+                try:
+                    page.get_by_text("登录", exact=True).first.click(timeout=_remaining_ms(deadline, 4000))
+                except Exception:  # noqa: BLE001 - the modal may already be open
+                    return False
+                return True
+
+            page.goto(HOME_URL, wait_until="domcontentloaded", timeout=_remaining_ms(deadline, 45000))
+            page.wait_for_timeout(_remaining_ms(deadline, 2000))
+            if time.monotonic() < deadline:
+                open_login()
+            page.wait_for_timeout(_remaining_ms(deadline, 1500))
             qr_sig = ""
             qr_since = 0.0
             last_click = 0.0
-            last_diag = 0.0
-            while time.time() < deadline:
+            last_diag = time.monotonic() - 5
+            verification_seen = False
+            while time.monotonic() < deadline:
                 cookies = context.cookies()
                 if any(c.get("name") in _LOGIN_COOKIES for c in cookies):
                     _write_netscape(cookies, store)
@@ -1211,9 +1303,9 @@ def _qr_login_attempt(store: Path, qr: Path, *, deadline: float, mode: str,
                         log("login cookie detected, saved %d cookies" % len(cookies))
                     return {"ok": True, "platform": "douyin", "cookie_path": str(store),
                             "qr_path": str(qr), "cookies": len(cookies)}
-                text = _page_text(page)
-                if log is not None and time.time() - last_diag > 5:
-                    last_diag = time.time()
+                text = _page_text(page, timeout_ms=_remaining_ms(deadline, 500))
+                if log is not None and time.monotonic() - last_diag >= 5:
+                    last_diag = time.monotonic()
                     try:
                         url = str(page.url)[:120]
                     except Exception:  # noqa: BLE001
@@ -1222,13 +1314,27 @@ def _qr_login_attempt(store: Path, qr: Path, *, deadline: float, mode: str,
                     login_names = [str(c.get("name")) for c in cookies if str(c.get("name")) in _LOGIN_COOKIES]
                     log("diag mode=%s url=%s cookies=%d login=%s %s" % (
                         mode, url, len(cookies), ",".join(login_names) or "-", ",".join(names)))
-                sig = _qr_signature(page)
-                if sig and sig != qr_sig:
+                if time.monotonic() >= deadline:
+                    break
+                verifying = _is_verification(page, text, deadline)
+                if time.monotonic() >= deadline:
+                    break
+                if verifying:
+                    verification_seen = True
+                    qr_sig = ""
+                    write_stage("verifying")
+                    page.wait_for_timeout(_remaining_ms(deadline, 2000))
+                    continue
+                sig = _qr_signature(page, deadline)
+                if verification_seen and sig is None:
+                    verification_seen = not open_login()
+                elif sig and sig != qr_sig:
+                    verification_seen = False
                     # A new QR appeared (first time or Douyin rotated it after expiry):
                     # screenshot once, never on every tick.
-                    if _capture_qr(page, qr):
+                    if _capture_qr(page, qr, deadline):
                         qr_sig = sig
-                        qr_since = time.time()
+                        qr_since = time.monotonic()
                         write_stage("qr")
                         if log is not None:
                             log("qr captured (%s)" % sig[:24])
@@ -1237,22 +1343,18 @@ def _qr_login_attempt(store: Path, qr: Path, *, deadline: float, mode: str,
                         write_stage("scanned")
                     elif any(k in text for k in ("已失效", "已过期", "二维码失效", "点击刷新")):
                         write_stage("expired")
-                        if time.time() - qr_since > 12 and time.time() - last_click > 5:
-                            last_click = time.time()
-                            _click_qr_refresh(page)
+                        if time.monotonic() - qr_since > 12 and time.monotonic() - last_click > 5:
+                            last_click = time.monotonic()
+                            _click_qr_refresh(page, deadline)
                             if log is not None:
                                 log("qr expired, clicked refresh")
-                        if time.time() - qr_since > 120:
+                        if time.monotonic() - qr_since > 120:
                             raise Video2AgentError(
                                 "E_DOUYIN_QR_EXPIRED",
                                 "抖音登录二维码已失效且无法自动刷新",
                                 "重新点一次扫码登录即可。",
                             )
-                elif qr_sig and not sig:
-                    # The modal vanished: either login succeeded (cookies may arrive a
-                    # tick later) or the user closed it; keep checking cookies.
-                    pass
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(_remaining_ms(deadline, 2000))
             write_stage("timeout")
             raise Video2AgentError(
                 "E_DOUYIN_LOGIN",
@@ -1299,7 +1401,7 @@ def qr_login(cookie_path: str | Path, qr_path: str | Path, *, timeout: float = 1
         except OSError:
             pass
 
-    overall = time.time() + max(60.0, float(timeout))
+    overall = time.monotonic() + max(60.0, float(timeout))
     # A real, VISIBLE window is required: two live tests showed that a headless or
     # off-screen window shows the same QR, but after the phone confirms the scan the
     # desktop page never receives the session (url unchanged, no sessionid cookie).

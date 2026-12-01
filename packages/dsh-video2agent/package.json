@@ -1,6 +1,6 @@
 {
   "name": "dsh-video2agent",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": false,
   "description": "Search and analyze YouTube, Bilibili, Douyin, and local videos with timecoded evidence.",
   "type": "module",

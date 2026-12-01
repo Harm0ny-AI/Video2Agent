@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 (2026-12-01)
+
+- **More reliable Douyin search and login verification.** Waits cleanly for delayed verification prompts to finish rendering, preserves search results and sign-in state after you complete verification, reopens the QR login dialog once verification succeeds, and prevents a signed-out account from being restored during search.
+- **Refreshed documentation and quick-start paths.** Dual-path `uvx` and `pip` setup for MCP clients, updated architecture and brand visuals, and direct links to docs and issue reporting inside the local Settings UI and CLI help.
+
 ## 0.4.1 (2026-11-30)
 
 - Add the PyPI package metadata required to list Video2Agent in the Official MCP Registry.

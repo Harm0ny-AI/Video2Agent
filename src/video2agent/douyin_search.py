@@ -430,13 +430,10 @@ def discover_douyin(
                 interrupted = True
                 break
             if not candidates and exc.code in ("E_DOUYIN_VERIFY", "E_DOUYIN_RISK"):
-                try:
-                    return _browser_result(
-                        query, cfg, target=target, uploader=uploader,
-                        after=after, before=before, cache_key=key,
-                    )
-                except Video2AgentError:
-                    raise exc
+                return _browser_result(
+                    query, cfg, target=target, uploader=uploader,
+                    after=after, before=before, cache_key=key,
+                )
             raise
         pages += 1
         items = data.get("data") or []
@@ -451,18 +448,10 @@ def discover_douyin(
                 })
                 interrupted = True
                 break
-            verify_error = Video2AgentError(
-                "E_DOUYIN_VERIFY",
-                "抖音搜索要求人机验证（滑块），这次搜索被风控拦截",
-                "在浏览器里完成一次抖音搜索验证，或在设置页重新登录抖音，然后立即重试。",
+            return _browser_result(
+                query, cfg, target=target, uploader=uploader,
+                after=after, before=before, cache_key=key,
             )
-            try:
-                return _browser_result(
-                    query, cfg, target=target, uploader=uploader,
-                    after=after, before=before, cache_key=key,
-                )
-            except Video2AgentError:
-                raise verify_error
         for item in items:
             if not isinstance(item, dict):
                 continue

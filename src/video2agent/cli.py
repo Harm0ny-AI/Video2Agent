@@ -534,8 +534,12 @@ def _make_parser() -> argparse.ArgumentParser:
         help="Netscape cookie file. A logged-in Bilibili export lets Video2Agent use uploader/AI subtitles instead of local ASR.",
     )
 
-    p = argparse.ArgumentParser(prog="video2agent", allow_abbrev=False,
-                                description="Video perception and retrieval for AI agents.")
+    p = argparse.ArgumentParser(
+        prog="video2agent",
+        allow_abbrev=False,
+        description="Local-first video search and frame-verified understanding for AI agents.",
+        epilog="Docs & issues: https://github.com/Harm0ny-AI/Video2Agent",
+    )
     p.add_argument("--version", action="version", version=f"video2agent {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 

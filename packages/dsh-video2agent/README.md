@@ -1,8 +1,8 @@
 # dsh-video2agent
 
-[English README on GitHub](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.md) · **简体中文**
+[GitHub 仓库（⭐ Star & 反馈）](https://github.com/Harm0ny-AI/Video2Agent) · [English README](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.md) · [MCP 通用接入（Claude / Cursor / Codex）](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.zh.md#快速上手) · **简体中文**
 
-**让 Agent 拥有视频检索和理解能力。**
+**盘活吃灰收藏夹，让 Agent 真正看懂视频。**
 
 在 DSH 中检索和分析 YouTube、B 站、抖音与本地视频。你可以读取收藏、查看长视频、比较多条视频，并通过时间码与原始画面核对答案。视频库默认保存在本机，云端识别和平台登录可按需开启。
 
@@ -61,7 +61,7 @@ dsh plugin --profile web add dsh-video2agent
 - 可选 B 站扫码登录，在 DSH 中查看收藏夹、历史、文件夹及 CC/AI 字幕。
 - 可选抖音登录，在任意会话查看自己的作品、收藏与喜欢列表。平台限制访问时会显示原因。
 - 默认本机处理；只有你明确请求的图文证据会进入当前对话模型，云端识别按设置页开关单独启用。
-- **兼容 MCP**：在 Cursor、VS Code 或其他 MCP 客户端中使用同一份本地视频库。接入步骤见 [MCP 快速接入](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.zh.md#mcp-快速接入)。
+- **兼容 MCP**：在 Cursor、VS Code 或其他 MCP 客户端中使用同一份本地视频库。接入步骤见 [30 秒上手](https://github.com/Harm0ny-AI/Video2Agent/blob/main/README.zh.md#快速上手)。
 
 ## 文档
 

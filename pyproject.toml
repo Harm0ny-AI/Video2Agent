@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.4.1"
-description = "Want your agent to search & understand videos? Choose Video2Agent! One-click install turns online & local videos into an agent source (Video-MME 87.8%). Local-first; optional login/cloud."
+version = "0.4.2"
+description = "Local-first MCP server & CLI for AI agents to search YouTube, Bilibili, Douyin, and local videos with timecoded frame evidence."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

@@ -929,6 +929,32 @@ _HTML_TEMPLATE = """<!doctype html>
     .msg.ok { background: var(--ok-bg); color: var(--ok-text); }
     .msg.err { background: var(--err-bg); color: var(--err-text); }
     .msg.warn { background: var(--warn-bg); color: var(--warn-text); }
+    .ui-footer {
+      margin-top: 22px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .ui-footer a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+    .ui-footer a:hover {
+      color: var(--accent);
+      text-decoration: underline;
+    }
+    .ui-footer-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
     button, a.btn {
       display: inline-flex;
       align-items: center;
@@ -1089,6 +1115,9 @@ _HTML_TEMPLATE = """<!doctype html>
         confirmLogout: "Sign out of this platform account?",
         testOk: "Connection OK",
         savedOk: "Saved.",
+        footerDocs: "Docs",
+        footerIssues: "Report an Issue",
+        footerGithub: "GitHub",
       },
       zh: {
         subtitle: "环境检查、云模型、本机模型、B 站/抖音登录、检索缓存与 MCP 配置。",
@@ -1178,6 +1207,9 @@ _HTML_TEMPLATE = """<!doctype html>
         confirmLogout: "确定退出当前平台登录？",
         testOk: "连接成功",
         savedOk: "已保存。",
+        footerDocs: "使用文档",
+        footerIssues: "反馈问题",
+        footerGithub: "GitHub 仓库",
       },
     };
 
@@ -1506,6 +1538,17 @@ _HTML_TEMPLATE = """<!doctype html>
           </div>
           <pre id="pre-mcp">${esc(JSON.stringify(d.mcp_config.uvx, null, 2))}</pre>
         </div>
+
+        <footer class="ui-footer">
+          <span>Video2Agent v${esc(d.version || "")}</span>
+          <span class="ui-footer-links">
+            <a href="https://github.com/Harm0ny-AI/Video2Agent#readme" target="_blank" rel="noopener noreferrer">${esc(t("footerDocs"))}</a>
+            <span>·</span>
+            <a href="https://github.com/Harm0ny-AI/Video2Agent/issues" target="_blank" rel="noopener noreferrer">${esc(t("footerIssues"))}</a>
+            <span>·</span>
+            <a href="https://github.com/Harm0ny-AI/Video2Agent" target="_blank" rel="noopener noreferrer">${esc(t("footerGithub"))}</a>
+          </span>
+        </footer>
       `;
 
       bindEvents();

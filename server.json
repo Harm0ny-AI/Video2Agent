@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Harm0ny-AI/video2agent",
   "title": "Video2Agent",
-  "description": "Search YouTube, Bilibili, Douyin, and local videos and answer questions with timecoded frames.",
+  "description": "Local-first MCP to search YouTube, Bilibili, Douyin & local videos with exact frame evidence.",
   "repository": {
     "url": "https://github.com/Harm0ny-AI/Video2Agent",
     "source": "github"
   },
-  "version": "0.4.1",
+  "version": "0.4.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "video2agent",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "runtimeHint": "uvx",
       "transport": {"type": "stdio"},
       "packageArguments": [{"type": "positional", "value": "mcp"}]

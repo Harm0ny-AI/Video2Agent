@@ -6,26 +6,26 @@ changing a boundary; the tests and inline comments carry the detailed rationale.
 ## Layers
 
 ```
-┌─────────────────────────────┐
-│ DSH plugin (packages/)      │  host routes + dock cards, no video work
-│  index.js / client.js       │
-└─────────────┬───────────────┘
-              │ spawns the installed CLI (`video2agent …`), never imports src/
-┌─────────────▼───────────────┐
-│ CLI (src/video2agent/cli.py)   │  argument parsing, JSON envelope, exit codes
-└─────────────┬───────────────┘
-              │
-┌─────────────▼───────────────┐
-│ Pipeline (pipeline.py)      │  ingest, evidence, search, overview, chapters
-│  media.py  captions.py      │  probe/frames/scenes · Bilibili subtitles
-│  bili_account.py            │  account library: read, plan, confirmed writes
-│  cloud.py local_models.py   │  OpenAI-compatible cloud ASR/OCR · local model presets/custom
-│  visual.py ocr.py text.py   │  OCR + labels · tokens/FTS · segmentation
-│  db.py     sources.py       │  SQLite (FTS5) · resolve/download
-└─────────────┬───────────────┘
-              │
-        $VIDEO2AGENT_HOME
-        library.db · media/ · derived/ · cookies/ · logs/
+┌─────────────────────────────┐   ┌─────────────────────────────────┐
+│ DSH plugin (packages/)      │   │ Local MCP Server (mcp_server.py)│
+│  index.js / client.js       │   │  stdio JSON-RPC · 11 tools      │
+└─────────────┬───────────────┘   └────────────────┬────────────────┘
+              │ spawns CLI (`video2agent …`)       │ calls engine + shared state
+┌─────────────▼────────────────────────────────────▼────────────────┐
+│ CLI & Local Settings UI (cli.py / web_ui.py)                      │
+└───────────────────────────────┬───────────────────────────────────┘
+                                │
+┌───────────────────────────────▼───────────────────────────────────┐
+│ Pipeline (pipeline.py)      │  ingest, evidence, search, overview │
+│  media.py  captions.py      │  probe/frames/scenes · subtitles    │
+│  bili_account.py  douyin.py │  optional account & platform reads  │
+│  cloud.py local_models.py   │  optional cloud & local ASR/OCR     │
+│  visual.py ocr.py text.py   │  OCR + labels · FTS · segmentation  │
+│  db.py     sources.py       │  SQLite (FTS5) · resolve/download   │
+└───────────────────────────────┬───────────────────────────────────┘
+                                │
+                          $VIDEO2AGENT_HOME
+              library.db · media/ · derived/ · logs/
 ```
 
 ## Data flow
@@ -83,6 +83,7 @@ DSH's, not ours.
 
 ## What this is not
 
-Not an editor, not a note template, not a summarizer. No MCP server by design.
-The product is the evidence: exact time, exact frame, exact text, plus the
-honest note when any of those could not be measured.
+Not a video editor, not a fixed note template, and not a caption-only summarizer.
+The product is the verifiable evidence layer (exposed via standard local MCP, CLI,
+and the native DSH plugin): exact time, exact frame, exact text, plus an honest
+note whenever any of those could not be measured.
