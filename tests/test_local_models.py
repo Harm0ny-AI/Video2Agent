@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from video2agent import local_models
+from video2agent import __version__, cli, fast_asr, local_models
 from video2agent.config import load_config
 from video2agent.util import Video2AgentError
 
@@ -22,12 +25,132 @@ class LocalModelTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_tiers_cover_low_to_enterprise(self):
+    def test_tiers_and_default(self):
         status = local_models.status(self.cfg)
         models = [p["model"] for p in status["tiers"]]
-        self.assertEqual(models, ["base", "small", "medium", "large-v3"])
-        self.assertIn("Ryzen", " ".join(p["cpu"] for p in status["tiers"]))
-        self.assertIn("Intel", " ".join(p["cpu"] for p in status["tiers"]))
+        self.assertEqual(models, ["sensevoice", "parakeet-v3", "whisper-turbo", "firered-asr"])
+        self.assertEqual({tier["engine"] for tier in status["tiers"]}, {"sherpa-onnx"})
+        self.assertEqual(status["asr"]["selected"], "sensevoice")
+        self.assertEqual(status["tier"], "fast")
+        self.assertEqual(local_models.status(self.cfg, "parakeet")["tier"], "en_pro")
+        self.assertEqual(local_models.status(self.cfg, "large-v3-turbo")["tier"], "multi")
+        self.assertEqual(local_models.status(self.cfg, "firered")["tier"], "zh_pro")
+        for model in ("small", "base", "tiny", "large-v3", "example/custom-whisper"):
+            with self.subTest(model=model):
+                legacy = local_models.status(self.cfg, model)
+                self.assertEqual(legacy["tier"], "custom")
+                self.assertEqual(legacy["asr"]["extra"], "asr")
+
+    def test_setup_installs_only_missing_components_and_persists_selection(self):
+        with (
+            patch.object(fast_asr, "fast_asr_runtime_available", side_effect=[False, True, True, True, True]),
+            patch.object(fast_asr, "fast_asr_cache_state", side_effect=[
+                {"cached": False}, {"cached": True}, {"cached": True}, {"cached": True},
+            ]),
+            patch.object(local_models, "install_extra_runtime") as install,
+            patch.object(local_models, "download") as download,
+        ):
+            result = local_models.setup_local_asr(self.cfg, "parakeet")
+            repeated = local_models.setup_local_asr(self.cfg)
+        self.assertEqual(load_config(self.tmp.name).get("asr_model"), "parakeet")
+        self.assertTrue(result["asr"]["usable"])
+        self.assertEqual(result["model"], "parakeet")
+        self.assertEqual(result["extra"], "fast-asr")
+        self.assertTrue(result["installed_runtime"])
+        self.assertTrue(result["downloaded_model"])
+        install.assert_called_once_with("fast-asr")
+        download.assert_called_once_with(self.cfg, "parakeet")
+        self.assertFalse(repeated["installed_runtime"])
+        self.assertFalse(repeated["downloaded_model"])
+
+    def test_setup_keeps_existing_whisper_selection(self):
+        local_models.select(self.cfg, "small")
+        cfg = load_config(self.tmp.name)
+        with (
+            patch.object(local_models, "asr_runtime_available", side_effect=[False, True, True]),
+            patch.object(local_models, "whisper_cache_state", return_value={"cached": True}),
+            patch.object(local_models, "install_extra_runtime") as install,
+            patch.object(local_models, "download") as download,
+        ):
+            result = local_models.setup_local_asr(cfg)
+        self.assertEqual(result["model"], "small")
+        self.assertTrue(result["installed_runtime"])
+        self.assertFalse(result["downloaded_model"])
+        install.assert_called_once_with("asr")
+        download.assert_not_called()
+
+    def test_installer_uses_pypi_then_tsinghua_with_a_pinned_extra(self):
+        prefix = ["uv", "pip", "install", "--python", sys.executable]
+        with (
+            patch.object(local_models, "detect_python_installer", return_value={"mode": "uv_pip", "cmd_prefix": prefix}),
+            patch.object(local_models.subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired(prefix, 300), subprocess.CompletedProcess(prefix, 0),
+            ]) as run,
+        ):
+            self.assertEqual(local_models.install_extra_runtime("fast-asr"), {"ok": True, "extra": "fast-asr"})
+        self.assertEqual([entry.args for entry in run.call_args_list], [
+            ([*prefix, "--index-url", index, f"video2agent[fast-asr]=={__version__}"],)
+            for index in ("https://pypi.org/simple", "https://pypi.tuna.tsinghua.edu.cn/simple")
+        ])
+
+    def test_temporary_environment_gets_a_one_line_remedy(self):
+        with (
+            patch.object(local_models, "_is_ephemeral_uvx", return_value=True),
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=False),
+            patch.object(local_models.subprocess, "run") as run,
+            patch.object(local_models, "download") as download,
+        ):
+            with self.assertRaises(Video2AgentError) as raised:
+                local_models.setup_local_asr(self.cfg)
+        self.assertEqual(raised.exception.code, "E_EPHEMERAL_ENV")
+        self.assertEqual(raised.exception.remedy, 'uv tool install "video2agent[fast-asr]"')
+        run.assert_not_called()
+        download.assert_not_called()
+
+    def test_fast_fallback_checks_other_tiers_before_whisper(self):
+        self.cfg.set("asr_model", "parakeet")
+        with (
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=True) as runtime,
+            patch.object(fast_asr, "fast_asr_cache_state", side_effect=lambda _, model: {"cached": model == "firered-asr"}),
+            patch.object(local_models, "asr_runtime_available", return_value=True) as whisper,
+        ):
+            self.assertEqual(local_models.cached_asr_route(self.cfg), (True, "firered-asr"))
+        self.assertEqual(runtime.call_args_list, [
+            call("parakeet"), call("sensevoice"), call("whisper-turbo"), call("firered-asr"),
+        ])
+        whisper.assert_not_called()
+
+    def test_legacy_whisper_caches_are_found_under_new_default(self):
+        with (
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=False),
+            patch.object(local_models, "asr_runtime_available", return_value=True),
+            patch.object(local_models, "whisper_cache_state") as cache,
+        ):
+            for ready, expected in [
+                ({"small", "base", "tiny"}, "small"), ({"base", "tiny"}, "base"), ({"tiny"}, "tiny"),
+            ]:
+                with self.subTest(expected=expected):
+                    cache.side_effect = lambda model: {"cached": model in ready}
+                    self.assertEqual(local_models.cached_asr_route(self.cfg), (True, expected))
+
+    def test_cli_models_setup_passes_optional_selection(self):
+        with patch.object(local_models, "setup_local_asr", return_value={"ok": True}) as setup:
+            for flags, expected in [([], ""), (["--model", "firered-asr"], "firered-asr")]:
+                args = cli._make_parser().parse_args(["models", "setup", *flags])
+                self.assertEqual(cli._run_models(args, self.cfg), {"ok": True})
+                setup.assert_called_with(self.cfg, expected)
+
+    def test_cli_setup_shows_ephemeral_remedy_without_error_code(self):
+        output = io.StringIO()
+        with (
+            patch.object(local_models, "_is_ephemeral_uvx", return_value=True),
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=False),
+            redirect_stdout(output),
+        ):
+            code = cli.main(["models", "setup", "--home", self.tmp.name])
+        self.assertEqual(code, 1)
+        self.assertIn('uv tool install "video2agent[fast-asr]"', output.getvalue())
+        self.assertNotIn("E_EPHEMERAL_ENV", output.getvalue())
 
     def test_ocr_status_explains_extra_availability(self):
         # The settings page must be able to say why local OCR is missing: the

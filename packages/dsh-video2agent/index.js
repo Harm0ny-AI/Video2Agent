@@ -652,7 +652,32 @@ const WORKER_IDLE_MS = 10 * 60 * 1000
 const WORKER_COMMANDS = new Set(['search', 'overview', 'transcript', 'compare', 'digest', 'perceive', 'evidence', 'frames', 'map', 'candidates', 'ocr-window', 'list', 'find', 'outline', 'read', 'admin'])
 // The worker is read-only; admin write actions must run in their own process and
 // must never be re-run by the worker-failure fallback.
-const ADMIN_WRITE_ACTIONS = new Set(['ocr-index', 'export', 'account', 'douyin'])
+const ADMIN_WRITE_ACTIONS = new Set(['ocr-index', 'export', 'account', 'douyin', 'setup-local-asr'])
+const FAST_ASR_MODELS = new Set([
+  'sensevoice', 'sensevoice-int8', 'sensevoice-small',
+  'parakeet-v3', 'parakeet', 'parakeet-tdt', 'parakeet-tdt-v3',
+  'whisper-turbo', 'large-v3-turbo', 'turbo',
+  'firered-asr', 'firered', 'firered-large', 'fire-red-asr',
+])
+const asrExtraForModel = (model) => FAST_ASR_MODELS.has(String(model).trim().toLowerCase()) ? 'fast-asr' : 'asr'
+const ASR_SETUP_ERRORS = new Set(['E_ASR_MISSING', 'E_ASR_NOT_CONFIGURED', 'E_MODEL_MISSING'])
+const ASR_SETUP_HINT = 'Answer with the available evidence first. Ask one brief question offering local speech '
+  + 'recognition (private, no API key, SenseVoice ~229 MB) or cloud speech recognition (no local model download). '
+  + 'After explicit consent to local installation, call video2agent(command="admin", admin_action="setup-local-asr") '
+  + 'directly, passing model if requested. After consent to cloud, guide the user to Video2Agent Settings → Cloud. '
+  + 'Never install or open Settings without explicit permission.'
+
+function needsSpeechSetup(overview) {
+  if (!overview || overview.media_state === 'deferred') return false
+  const segments = overview.counts?.transcript_segments ?? overview.counts?.segments
+  if (overview.capabilities?.transcript === true || (overview.capabilities?.transcript !== false && segments > 0)
+    || overview.transcript_preview?.length || overview.transcript?.length
+    || overview.metrics?.asr?.no_speech || overview.audio?.has_audio === false) return false
+  const codes = new Set(Array.isArray(overview.warnings) ? overview.warnings.map((warning) => warning?.code) : [])
+  if (codes.has('NO_AUDIO') || codes.has('NO_SPEECH')) return false
+  return segments === 0 || [...codes].some((code) => ASR_SETUP_ERRORS.has(code)
+    || ['NO_TRANSCRIPT', 'ASR_FAILED', 'ASR_SKIPPED'].includes(code))
+}
 
 // Hard routing: public practical questions try one Bilibili/Douyin find before
 // web search. It is registered only after the tool exists, owned by this plugin's
@@ -671,6 +696,8 @@ If the relevant candidates are not enough, call find again with a different sear
 If a candidate looks like it can answer the question, analyze it: one video is enough when it covers the question; when the question needs comparison or several sources, select several at once (within the tool's limit) and process them together. Do not skip a candidate because it is long, slow, or costly — that cost is allowed here. Do not read the whole list, and do not stop after a single video if the question is not covered.
 
 For a UI/interaction bug in the user's own app: ask for a recording that reproduces it, analyze it with outline/perceive/evidence, and do not search for private code or data.
+
+When missing speech recognition blocks the answer, follow setup_hint. ${ASR_SETUP_HINT} Skip the offer when subtitles are ready or there is no speech.
 
 When the user says not to use video, do not call video2agent.`
 
@@ -1268,6 +1295,7 @@ function commandArgs(args) {
     // Accept `action` as an alias: real model calls used it, and with
     // additionalProperties:false that silently fell back to the local list.
     const action = String(args.admin_action || args.action || 'list')
+    if (action === 'setup-local-asr') return null // Handled by execute with the install lock.
     if (action === 'douyin') return douyinAccountArgs(args)
     const mapped = action === 'export' ? 'export'
       : (action === 'ocr-index' ? 'ocr-index' : (action === 'account' ? 'account' : (action === 'doctor' ? 'doctor' : 'list')))
@@ -1308,7 +1336,10 @@ function commandArgs(args) {
   if (command === 'resolve') {
     const url = args.url || args.source
     if (!url || badPositional(url)) return null
-    return ['resolve', String(url), '--json']
+    const resolve = ['resolve', String(url)]
+    if (args.community === true) resolve.push('--community')
+    if (args.playlist === true) resolve.push('--playlist')
+    return [...resolve, '--json']
   }
   if (command === 'ingest') {
     if (!args.source || badPositional(args.source)) return null
@@ -1367,6 +1398,10 @@ function commandArgs(args) {
     const out = ['perceive', String(args.video_id)]
     if (args.start) out.push('--start', String(args.start))
     if (args.end) out.push('--end', String(args.end))
+    const roi = String(args.roi ?? '').trim()
+    const compare = String(args.compare_video_id ?? '').trim()
+    if (roi) out.push('--roi', roi)
+    if (compare) out.push('--compare', compare)
     if (args.fps !== undefined && args.fps !== null) {
       out.push('--fps', String(clampInt(args.fps, 10, 1, 30)))
     }
@@ -1859,8 +1894,8 @@ export function apply(ctx, config) {
   // ---- Environment check + one-click install --------------------------------
   // The plugin is a thin DSH layer; the video work runs in a Python CLI that
   // needs Python 3.11+ and FFmpeg. The settings page checks those and can install
-  // what is missing. Only the page can start an install (loopback JSON POST,
-  // guardWrite); the model-facing tool has no command that reaches it.
+  // what is missing. Local speech setup can also run after the user explicitly
+  // chooses installation in chat.
   const SETUP_INSTALL_TIMEOUT = 15 * 60 * 1000
   // One global install/update lock, not one per button. Auto-update, a manual
   // engine update, and install-all all mutate the same interpreter/site-packages,
@@ -2035,19 +2070,20 @@ export function apply(ctx, config) {
         const data = JSON.parse(String(r.out || '').trim() || '{}')
         const ocr = data && data.ocr
         if (r.code === 0 && ocr && typeof ocr.available === 'boolean') {
-          const engine = String(ocr.engine_package || (ocr.available ? 'rapidocr' : ''))
+          const zeroInstall = ocr.available && ocr.zero_install === true
+          const engine = String(ocr.engine_package || ocr.engine || (ocr.available && !zeroInstall ? 'rapidocr' : ''))
           return {
-            ok: !!ocr.available,
+            ok: ocr.available,
             supported: true,
-            detail: ocr.available ? ('已安装' + (engine ? '（' + engine + '）' : '')) : '未安装',
-            engine,
+            detail: zeroInstall ? '已就绪（系统内置）' : ocr.available ? '已就绪（本地高精度）' : '未安装',
+            engine: zeroInstall ? (ocr.engine || engine) : engine,
+            zero_install: zeroInstall,
             version: String(ocr.version || ''),
           }
         }
       } catch {}
     }
-    const detail = !python.ok ? '需要 CLI 或 Python' : '可选'
-    if (!python.ok) return { ok: false, supported, detail, engine: '', version: '' }
+    if (!python.ok) return { ok: false, supported, detail: '请先安装视频引擎', engine: '', version: '' }
     const probe = await runCommand(python.command, [
       ...python.prefix, '-c',
       "import importlib.util as u; print('rapidocr' if u.find_spec('rapidocr') else ('legacy' if u.find_spec('rapidocr_onnxruntime') else ''))",
@@ -2056,7 +2092,7 @@ export function apply(ctx, config) {
     return {
       ok: engine !== '',
       supported,
-      detail: engine === 'rapidocr' ? '已安装（rapidocr 3.x）' : engine === 'legacy' ? '已安装（rapidocr-onnxruntime）' : '未安装',
+      detail: engine ? '已就绪（本地高精度）' : '未安装',
       engine: engine === 'legacy' ? 'rapidocr-onnxruntime' : engine,
     }
   }
@@ -2248,7 +2284,7 @@ export function apply(ctx, config) {
         ffmpeg: ffmpegHint,
         browser: 'pip install "video2agent[browser]"（Playwright，用于抖音登录/账号读取）',
       },
-      ocr: { ok: ocr.ok, supported: ocr.supported, detail: ocr.detail, engine: ocr.engine, version: ocr.version || '' },
+      ocr: { ok: ocr.ok, supported: ocr.supported, detail: ocr.detail, engine: ocr.engine, version: ocr.version || '', zero_install: !!ocr.zero_install },
       browser: { ok: browser.ok, supported: browser.supported, detail: browser.detail, version: browser.version || '', interpreter: browser.interpreter || "" },
       canInstall: {
         cli: runtimePython.ok && !cliOk,
@@ -2545,7 +2581,12 @@ export function apply(ctx, config) {
       '    asr = callable(WhisperModel)',
       'except Exception:',
       '    asr = False',
-      'print(json.dumps({"ok": True, "browser": browser, "ocr": ocr, "asr": asr}))',
+      'try:',
+      '    import sherpa_onnx',
+      '    fast_asr = callable(sherpa_onnx.OfflineRecognizer.from_sense_voice) and callable(sherpa_onnx.VoiceActivityDetector)',
+      'except Exception:',
+      '    fast_asr = False',
+      'print(json.dumps({"ok": True, "browser": browser, "ocr": ocr, "asr": asr, "fast-asr": fast_asr}))',
     ].join('\n')
     const r = await runCommand(target.command, [...(target.prefix || []), '-c', code], 30000)
     const line = String(r.out || '').trim().split('\n').pop() || ''
@@ -2555,6 +2596,7 @@ export function apply(ctx, config) {
       if (data.browser === true) extras.push('browser')
       if (data.ocr === true) extras.push('ocr')
       if (data.asr === true) extras.push('asr')
+      if (data['fast-asr'] === true) extras.push('fast-asr')
       return { ok: r.code === 0 && data.ok === true, extras, detail: '' }
     } catch {
       return { ok: false, extras: [], detail: line.slice(0, 300) }
@@ -3171,15 +3213,23 @@ export function apply(ctx, config) {
     return runCommand(interpreter.command, args, SETUP_INSTALL_TIMEOUT)
   }
 
-  async function installAsr() {
+  async function installAsr(extra, model) {
+    const selected = String(model || '').trim()
+    if (selected) {
+      extra = asrExtraForModel(selected)
+    } else if (extra !== 'asr' && extra !== 'fast-asr') {
+      extra = 'asr'
+      const status = await runCli(['models', 'status', '--json'], 30000)
+      if (status.code === 0 && parseJsonObjectText(status.out)?.asr?.extra === 'fast-asr') extra = 'fast-asr'
+    }
     const before = await setupStatus()
     const python = await componentInstallInterpreter(before)
     const version = python.ok && await componentEngineVersion(python, before)
     if (version) {
-      const installed = await componentPipInstall(python, 'asr', version)
+      const installed = await componentPipInstall(python, extra, version)
       if (installed.code === 0) {
         const verified = await probeEngineExtras(python)
-        if (verified.ok && verified.extras.includes('asr')) {
+        if (verified.ok && verified.extras.includes(extra)) {
           markWorkerStale()
           return { ok: true }
         }
@@ -3193,6 +3243,35 @@ export function apply(ctx, config) {
         remedy: '请检查网络后重试，也可以在设置中连接云端识别。',
       },
     }
+  }
+
+  async function setupLocalAsr(requestedModel) {
+    const model = String(requestedModel || '').trim() || 'sensevoice'
+    if (model.length > 300 || badPositional(model) || /[\u0000-\u001f]/.test(model)) {
+      return { ok: false, error: { code: 'E_ARGS', message: '请选择有效的本地语音模型。' } }
+    }
+    const failed = { ok: false, error: {
+      code: 'E_ASR_SETUP', message: '无法准备本地语音识别。', remedy: '请检查网络后重试。',
+    } }
+    return withInstallLock('enable-asr', async () => {
+      const extra = asrExtraForModel(model)
+      const selected = await runCli(['models', 'select', '--model', model, '--json'], 30000)
+      const asr = parseJsonObjectText(selected.out)?.asr
+      if (selected.code !== 0 || !asr) return failed
+      if (!asr.runtime_available) {
+        const installed = await installAsr(extra, model)
+        if (!installed.ok) return installed
+      }
+      if (!asr.cached) {
+        const download = await runCli(['models', 'download', '--model', model, '--json'], 600000)
+        if (download.code !== 0) return failed
+      }
+      const checked = await runCli(['models', 'status', '--model', model, '--json'], 30000)
+      const status = parseJsonObjectText(checked.out)
+      if (checked.code !== 0 || !status?.asr?.usable) return failed
+      return { ...status, ok: true, model: status.asr.selected, extra,
+        installed_runtime: !asr.runtime_available, downloaded_model: !asr.cached }
+    })
   }
 
   // Optional local OCR (rapidocr-onnxruntime). Separate from installCli: the
@@ -3218,7 +3297,7 @@ export function apply(ctx, config) {
         error: {
           code: 'E_PIP',
           message: '本地 OCR 安装失败',
-          remedy: '检查网络后重试；也可改用云端 OCR，或手动运行 pip install "video2agent[ocr]"。',
+          remedy: '请检查网络后重试，也可以在设置中启用云端 OCR。',
         },
         output,
         status,
@@ -3689,9 +3768,13 @@ export function apply(ctx, config) {
             let incoming = null
             try { incoming = JSON.parse(body || '{}') } catch { incoming = null }
             const action = String((incoming && incoming.action) || '')
-            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr', 'enable-asr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
+            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr', 'enable-asr', 'setup-local-asr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
+            if (action === 'setup-local-asr') {
+              const result = await setupLocalAsr(incoming.model)
+              return sendJson(res, result.ok ? 200 : 502, result)
+            }
             if (action === 'enable-asr') {
-              const result = await installAsr()
+              const result = await withInstallLock('enable-asr', () => installAsr(incoming.extra, incoming.model))
               return sendJson(res, result.ok ? 200 : 502, result)
             }
             let argv
@@ -5107,6 +5190,7 @@ function guardWrite(req, res) {
   __test.installBrowser = installBrowser
   __test.installOcr = installOcr
   __test.componentInstallInterpreter = componentInstallInterpreter
+  __test.probeEngineExtras = probeEngineExtras
   __test.installAll = installAll
   __test.detectBrowser = detectBrowser
   __test.detectPlaywrightBrowser = detectPlaywrightBrowser
@@ -5447,8 +5531,8 @@ function guardWrite(req, res) {
       + 'read (transcript with timestamps; compare packs 2-10 videos), '
       + 'evidence (a timestamp plus its on-screen text and an optional frame), '
       + 'frames (exact frames, windows, sheets; view:candidates for shots; view:ocr to read a window), '
-      + 'perceive (number-only motion/cut/loop map for a window, never images), '
-      + 'admin (list, export, ocr-index, account read-only for Bilibili, douyin reads (one or 1-10 profiles), doctor). Call it directly at the top '
+      + 'perceive (motion/cut/loop metrics, roi for detail, compare_video_id for before/after), '
+      + 'admin (list, export, ocr-index, account, douyin, doctor, setup-local-asr only after explicit consent). Call it directly at the top '
       + 'level; in a harness that only exposes run_code, wrap it in run_code (the dock card may not render); never shell out to the CLI. On failure return the error; do not invent content.',
     parameters: {
       type: 'object',
@@ -5465,6 +5549,14 @@ function guardWrite(req, res) {
           enum: ['auto', 'all', 'youtube', 'bilibili', 'douyin', 'youtube_bilibili', 'library', 'transcript', 'compare'],
           description: 'find: configured default, auto, youtube, bilibili, douyin (when requested), youtube_bilibili, all, or library. read: transcript or compare. ingest with job_id and wait_ms: transcript for questions about what was said. If transcript_ready is true, read that video_id while visual analysis continues. Omit scope to wait for full analysis.',
         },
+        community: {
+          type: 'boolean',
+          description: 'find with a URL: include pinned/top comments and a Bilibili danmaku summary.',
+        },
+        playlist: {
+          type: 'boolean',
+          description: 'find with a YouTube video URL: list entries from its attached playlist. Playlist URLs list entries automatically.',
+        },
         detail: {
           type: 'string',
           enum: ['digest', 'overview', 'map'],
@@ -5479,8 +5571,12 @@ function guardWrite(req, res) {
         },
         admin_action: {
           type: 'string',
-          enum: ['list', 'export', 'ocr-index', 'account', 'douyin', 'doctor'],
-          description: 'admin: list (default), export, ocr-index (slow full-video indexing — skip during normal QA; use evidence or frames view:"ocr" instead), account (Bilibili), douyin (one or 1-10 profiles), or doctor. For a creator full-works timeline use admin_action:"douyin" + douyin_action:"videos" with the sec_uid. For 1-10 creators use douyin_action:"profiles" + douyin_urls. Use this exact field name (admin_action), not action.',
+          enum: ['list', 'export', 'ocr-index', 'account', 'douyin', 'doctor', 'setup-local-asr'],
+          description: 'admin: list (default), export, ocr-index (skip for normal QA), account (Bilibili), douyin (one or 1-10 profiles), doctor, or setup-local-asr (install local speech recognition and download the model in one step ONLY after explicit user consent).',
+        },
+        model: {
+          type: 'string',
+          description: 'admin setup-local-asr: sensevoice (default, ~229 MB), parakeet-v3, whisper-turbo, firered-asr, or a custom Whisper model.',
         },
         douyin_action: {
           type: 'string',
@@ -5524,7 +5620,7 @@ function guardWrite(req, res) {
         before: { type: 'string', description: 'find: published on/before (2026-10-26 or 30d).' },
         covers: { type: 'boolean', description: 'find: OCR covers for visual matching (default off, ~10s).' },
         source: { type: 'string', description: 'ingest: local path or URL.' },
-        url: { type: 'string', description: 'find: URL to resolve title/cover/duration.' },
+        url: { type: 'string', description: 'find: preview a video URL for title, cover, duration, chapters, and Bilibili parts when available. YouTube playlist URLs list entries.' },
         video_id: { type: 'string', description: 'Target video: a vid_ id, or the BV id / URL of an indexed video (resolved automatically).' },
         compare_video_ids: {
           type: 'array',
@@ -5565,6 +5661,8 @@ function guardWrite(req, res) {
         timestamp: { type: 'string', description: 'Alias of at (evidence/frames); at wins when both are set.' },
         max_images: { type: 'number', description: 'evidence: image budget for a multi-moment call (1-6).' },
         crop: { type: 'string', description: 'frames: normalized x,y,w,h (0-1).' },
+        roi: { type: 'string', description: 'perceive: normalized x,y,w,h (0-1) for higher-detail motion in a region.' },
+        compare_video_id: { type: 'string', description: 'perceive: second video ID for a before/after diff.' },
         scale: { type: 'number', description: 'frames: crop upscale 1-3.' },
         start: { type: 'string', description: 'Range start: seconds by default (548), or 548s / 00:09:08 / 548000ms.' },
         end: { type: 'string', description: 'Range end, same units as start (seconds by default).' },
@@ -5622,7 +5720,9 @@ function guardWrite(req, res) {
             ? text.slice(0, 60000)
             : error.code === 'E_ACCOUNT_PARTIAL' && !text.trim().startsWith('{')
               ? text.slice(0, 60000) : ''
-          return [{ type: 'text', text: JSON.stringify({ ok: false, error, text: inner }) }]
+        return [{ type: 'text', text: JSON.stringify({ ok: false, error, text: inner,
+          ...(ASR_SETUP_ERRORS.has(error.code) ? { setup_hint: ASR_SETUP_HINT } : {}),
+        }) }]
         }
         const blocks = [{ type: 'text', text }]
         // The frames the user is looking at are the same frames the model reads.
@@ -5639,6 +5739,10 @@ function guardWrite(req, res) {
       // Every tool path (including shortlist/campaign starts) waits for the one
       // startup engine probe/update. While it runs, no old CLI is spawned.
       await waitForEngineReady()
+      if (args.command === 'admin' && (args.admin_action || args.action) === 'setup-local-asr') {
+        const result = await setupLocalAsr(args.model)
+        return { ok: result.ok, text: JSON.stringify(redactTextPaths(result)), ...(result.ok ? {} : { error: result.error }) }
+      }
       if (String(args.command || '') === 'campaign') return executeCampaign(args, sessionId)
       if (String(args.command || '') === 'shortlist') return executeShortlist(args, sessionId)
       if (String(args.command || '') === 'ingest' && args.campaign_id) return executeCampaign(args, sessionId)
@@ -5707,6 +5811,10 @@ function guardWrite(req, res) {
         throw e
       }
       const error = cliError(r)
+      if (ASR_SETUP_ERRORS.has(error?.code)) {
+        error.message = '当前无法从视频生成语音转写。'
+        error.remedy = '可启用本地语音识别，或在设置中连接云端语音识别。'
+      }
       const full = String(r.out || r.err || 'no output')
       const cut = full.length > 60000
       // A truncated JSON payload is not a partial success: the model cannot
@@ -5966,6 +6074,12 @@ function guardWrite(req, res) {
         }
       }
       const visualCommand = ['evidence', 'frames', 'digest', 'candidates'].includes(cliCommand)
+      if (ASR_SETUP_ERRORS.has(error?.code) || (r.code === 0 && ['ingest', 'jobs', 'overview', 'digest'].includes(cliCommand))) {
+        const parsed = parseJsonObjectText(text)
+        if (parsed && (error || needsSpeechSetup(parsed.overview || parsed))) {
+          text = JSON.stringify({ ...parsed, setup_hint: ASR_SETUP_HINT })
+        }
+      }
       if (r.code === 0 && !visualCommand) {
         try {
           const parsed = JSON.parse(text)
@@ -6007,4 +6121,4 @@ function guardWrite(req, res) {
 }
 // Test-only surface: the Node harness asserts the argv the tool would run and the
 // merged settings precedence without spawning the CLI.
-export const __test = { commandArgs, readMergedSettings, jobFromCliPayload, frameUrlFor, doctorFailure, redactTextPaths, workerEligible, runWorker, stopWorker, workerPid, parseJsonObjectText }
+export const __test = { commandArgs, readMergedSettings, jobFromCliPayload, frameUrlFor, doctorFailure, redactTextPaths, workerEligible, runWorker, stopWorker, workerPid, parseJsonObjectText, asrExtraForModel, needsSpeechSetup }

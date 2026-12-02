@@ -10,22 +10,19 @@ search/cache policy, and MCP client config) without API keys ever entering chat.
 from __future__ import annotations
 
 import hmac
-import importlib.util
+import importlib
 import json
-import os
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
 import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, bili_auth, cloud
+from . import __version__, bili_auth, cloud, fast_asr, local_models
 from .config import Config, doctor, load_config
 from .douyin_search import login_status as douyin_login_status
 from .storage import cache_policy, cached_usage, plan_cache_purge, release_media
@@ -36,83 +33,15 @@ _MAX_BODY_BYTES = 64 * 1024
 
 _INSTALL_ALLOWLIST: dict[str, str] = {
     "asr": f"video2agent[asr]=={__version__}",
+    "fast-asr": f"video2agent[fast-asr]=={__version__}",
     "ocr": "video2agent[ocr]",
     "browser": "video2agent[browser]",
 }
-
-_MODEL_TIERS_FALLBACK = [
-    {
-        "id": "low",
-        "label": "入门",
-        "model": "base",
-        "size": "约 145MB",
-        "cpu_short": "4 核 8GB",
-        "note": "老办公本/迷你主机；速度优先。",
-    },
-    {
-        "id": "mid",
-        "label": "中端",
-        "model": "small",
-        "size": "约 464MB",
-        "cpu_short": "6–8 核 16GB",
-        "note": "主流轻薄本/台式机；默认推荐，准确率与速度均衡。",
-    },
-    {
-        "id": "high",
-        "label": "高端",
-        "model": "medium",
-        "size": "约 1.5GB",
-        "cpu_short": "8 核 / 独显",
-        "note": "长视频、课程、会议；有独显会明显更快。",
-    },
-    {
-        "id": "enterprise",
-        "label": "企业级",
-        "model": "large-v3",
-        "size": "约 3GB",
-        "cpu_short": "多 GPU / 64GB+",
-        "note": "批量、多语种、高质量归档；建议使用 GPU。",
-    },
-]
-
 
 def _subprocess_kwargs() -> dict[str, Any]:
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     return {}
-
-
-def _is_ephemeral_uvx() -> bool:
-    def path_parts(path: Path) -> tuple[str, ...]:
-        return tuple(part.casefold() for part in path.parts)
-
-    cache_dir = os.environ.get("UV_CACHE_DIR")
-    cache = Path(cache_dir).expanduser() if cache_dir else None
-    cache_roots = {path_parts(cache.absolute()), path_parts(cache.resolve())} if cache else set()
-    for runtime in (Path(sys.executable), Path(sys.prefix)):
-        # A uv environment can point at a shared Python via a symlink.
-        for parts in {path_parts(runtime.absolute()), path_parts(runtime.resolve())}:
-            for index, part in enumerate(parts):
-                if not part.startswith(("archive-v", "ephemeral", "environments-v")):
-                    continue
-                parent = parts[:index]
-                if (any(parent[:len(root)] == root for root in cache_roots)
-                        or parent[-1:] in {("uv",), ("uv-cache",)}
-                        or parent[-2:] == ("uv", "cache")):
-                    return True
-    return False
-
-
-def _detect_python_installer() -> dict[str, Any]:
-    if _is_ephemeral_uvx():
-        mode, prefix = "ephemeral_uvx", None
-    elif importlib.util.find_spec("pip") is not None:
-        mode, prefix = "pip", [sys.executable, "-m", "pip", "install"]
-    elif uv := shutil.which("uv"):
-        mode, prefix = "uv_pip", [uv, "pip", "install", "--python", sys.executable]
-    else:
-        mode, prefix = "unavailable", None
-    return {"mode": mode, "can_install_python_extras": prefix is not None, "cmd_prefix": prefix}
 
 
 def _extra_install_commands(mode: str) -> dict[str, str]:
@@ -142,17 +71,18 @@ def _mcp_configs() -> dict[str, Any]:
 
 def _safe_models_status(cfg: Config) -> dict[str, Any]:
     try:
-        from . import local_models
-
         return local_models.status(cfg)
     except Exception as exc:  # noqa: BLE001
+        selected = str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL)
+        canonical = fast_asr.canonical_fast_asr_model(selected)
+        tier = next((tier["id"] for tier in local_models.TIERS if tier["model"] == (canonical or selected)), "custom")
         return {
             "ok": False,
-            "asr": {"selected": str(cfg.get("asr_model") or "small"), "cached": False,
+            "asr": {"selected": selected, "cached": False, "extra": "fast-asr" if canonical else "asr",
                     "runtime_available": False, "usable": False, "bytes": 0, "path": None},
-            "tiers": _MODEL_TIERS_FALLBACK,
-            "tier": "mid",
-            "custom": False,
+            "tiers": local_models.TIERS,
+            "tier": tier,
+            "custom": tier == "custom",
             "ocr": {"available": False, "engine": "RapidOCR", "selected": "builtin"},
             "error": str(exc),
         }
@@ -248,7 +178,7 @@ class _UiController:
 
     def build_state(self) -> dict[str, Any]:
         cfg = self.reload_cfg()
-        installer = _detect_python_installer()
+        installer = local_models.detect_python_installer()
         try:
             cloud_st = cloud.status(cfg)
         except Exception as exc:  # noqa: BLE001
@@ -300,10 +230,12 @@ class _UiController:
             )
         cmd_prefix = None
         with self._lock:
+            if self._model_task["running"] and self._model_task.get("setup"):
+                raise Video2AgentError("E_BUSY", "Local speech setup is in progress. Try again when it finishes.")
             if self._install_task["running"]:
                 return {"ok": True, "started": False, "task": dict(self._install_task)}
             if pkg:
-                installer = _detect_python_installer()
+                installer = local_models.detect_python_installer()
                 if not installer["can_install_python_extras"]:
                     self._install_task = {
                         "running": False, "component": comp, "ok": False,
@@ -331,11 +263,13 @@ class _UiController:
                     **_subprocess_kwargs(),
                 )
                 ok = proc.returncode == 0
-                if ok and comp == "asr":
-                    from .local_models import asr_runtime_available
-
+                if ok and comp in {"asr", "fast-asr"}:
                     importlib.invalidate_caches()
-                    ok = asr_runtime_available()
+                    selected = str(self.cfg.get("asr_model") or fast_asr.DEFAULT_MODEL)
+                    if comp == "fast-asr":
+                        ok = fast_asr.fast_asr_runtime_available(fast_asr.canonical_fast_asr_model(selected))
+                    else:
+                        ok = local_models.asr_runtime_available()
                     if not ok:
                         err = "Local speech recognition is still unavailable after installation."
                 elif not ok:
@@ -352,21 +286,24 @@ class _UiController:
         threading.Thread(target=_worker, name=f"v2a-ui-install-{comp}", daemon=True).start()
         return {"ok": True, "started": True, "task": self.install_task_state()}
 
-    def start_model_download(self, model: str) -> dict[str, Any]:
-        from . import local_models
-
-        selected = local_models._clean_model(model or str(self.cfg.get("asr_model") or "small"))
+    def start_model_download(self, model: str, *, setup: bool = False) -> dict[str, Any]:
+        selected = local_models._clean_model(model or str(self.cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
         with self._lock:
+            if setup and self._install_task["running"]:
+                raise Video2AgentError("E_BUSY", "An installation is in progress. Try again when it finishes.")
             if self._model_task["running"]:
                 return {"ok": True, "started": False, "task": dict(self._model_task)}
-            self._model_task = {"running": True, "model": selected, "ok": None, "error": None}
+            self._model_task = {"running": True, "model": selected, "ok": None, "error": None, "setup": setup}
 
         def _worker() -> None:
             ok = False
             err = None
             try:
                 cfg = self.reload_cfg()
-                local_models.download(cfg, selected)
+                if setup:
+                    local_models.setup_local_asr(cfg, selected)
+                else:
+                    local_models.download(cfg, selected)
                 ok = True
             except Video2AgentError as exc:
                 err = {"code": exc.code, "message": exc.message, "remedy": exc.remedy}
@@ -641,24 +578,20 @@ def _make_handler(controller: _UiController, default_lang: str):
                     self._send_json(200, {"ok": True, "cloud": cloud.status(cfg)})
                     return
                 if path == "/api/models/select":
-                    from . import local_models
-
                     st = local_models.select(cfg, str(data.get("model") or ""))
                     self._send_json(200, {"ok": True, "models": st})
                     return
-                if path == "/api/models/download":
-                    res = controller.start_model_download(str(data.get("model") or ""))
+                if path in {"/api/models/download", "/api/models/setup"}:
+                    res = controller.start_model_download(
+                        str(data.get("model") or ""), setup=path == "/api/models/setup",
+                    )
                     self._send_json(200, res)
                     return
                 if path == "/api/models/uninstall":
-                    from . import local_models
-
                     st = local_models.uninstall(cfg, str(data.get("model") or ""))
                     self._send_json(200, {"ok": True, "models": st})
                     return
                 if path == "/api/models/select-ocr":
-                    from . import local_models
-
                     st = local_models.select_ocr(cfg, str(data.get("config_path") or ""))
                     self._send_json(200, {"ok": True, "models": st})
                     return
@@ -676,12 +609,15 @@ def _make_handler(controller: _UiController, default_lang: str):
                     self._send_json(200, res)
                     return
                 if path == "/api/douyin/logout":
+                    from .browser import clear_persistent_profile
+
                     for name in ("douyin.txt", "douyin_qr.png", "douyin_login.json"):
                         p = cfg.home / "cookies" / name
                         try:
                             p.unlink(missing_ok=True)
                         except OSError:
                             pass
+                    clear_persistent_profile(cfg.home / "cookies" / "douyin.txt")
                     self._send_json(200, {"ok": True, "douyin": _safe_douyin_status(cfg, controller)})
                     return
                 if path == "/api/settings":
@@ -853,7 +789,7 @@ _HTML_TEMPLATE = """<!doctype html>
       font-size: 14px;
       line-height: 1.5;
     }
-    .wrap { max-width: 780px; margin: 0 auto; }
+    .wrap { max-width: 940px; margin: 0 auto; }
     .top {
       display: flex;
       justify-content: space-between;
@@ -995,6 +931,10 @@ _HTML_TEMPLATE = """<!doctype html>
       font-weight: 500;
     }
     label.field { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .cloud-switches { display: grid; gap: 8px; margin-top: 12px; }
+    .cloud-switches.inactive { opacity: 0.58; }
+    .cloud-switches.inactive label { cursor: default; }
+    .cloud-key { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 10px; }
     pre {
       margin: 8px 0 0;
       padding: 10px 12px;
@@ -1006,18 +946,28 @@ _HTML_TEMPLATE = """<!doctype html>
     }
     .qr-box { margin-top: 10px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
     .qr-box img { width: 152px; height: 152px; border-radius: 10px; background: #fff; padding: 6px; border: 1px solid var(--border); }
-    .tier-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-top: 10px; }
-    .tier {
+    .tiers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+    @media (max-width: 720px) {
+      .tiers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    button.tier {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: flex-start;
       border: 1px solid var(--border);
       background: var(--surface);
+      color: var(--text);
       border-radius: 10px;
       padding: 9px 10px;
       cursor: pointer;
       text-align: left;
+      overflow-wrap: anywhere;
     }
-    .tier.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    button.tier.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
     .tier-name { font-weight: 700; font-size: 13px; }
-    .tier-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .tier-meta { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-top: 2px; }
+    .tier-note { margin-top: 6px; }
   </style>
 </head>
 <body>
@@ -1028,20 +978,23 @@ _HTML_TEMPLATE = """<!doctype html>
     const BOOT = __V2A_BOOT_JSON__;
     const I18N = {
       en: {
-        subtitle: "Environment checks, cloud models, local models, Bilibili/Douyin login, search, cache, and MCP setup.",
+        subtitle: "Environment checks, local models, optional cloud services, platform accounts, and preferences.",
         envTitle: "Environment Check",
         recheck: "Recheck",
-        installOcr: "Install Local OCR",
-        installBrowser: "Install Browser Extra",
+        installOcr: "Install Local Text Reading",
+        installBrowser: "Prepare Browser Sign-In",
         installing: "Installing...",
         extraInstallTemporary: "This temporary uvx session uses a separate install for local components. Copy and run the command you need.",
         extraInstallUnavailable: "Settings cannot add local components in this environment. Copy and run the command you need.",
-        extraInstallCloud: "Cloud speech recognition and OCR work as soon as you configure them, without local components.",
+        extraInstallCloud: "You can also set up cloud transcription and text reading below.",
         extraInstallFailed: "Could not install the local component. Check your connection and try again.",
         installFfmpeg: "Prepare Media Tools",
-        ffmpegGuide: "FFmpeg is set up when you first need it. You can also prepare it now.",
-        ffmpegInstallFailed: "Could not prepare media tools. Check your connection or FFmpeg settings and try again.",
-        getKeyTitle: "Get API Key",
+        ffmpegGuide: "Media tools are set up when you first need them. You can also prepare them now.",
+        ffmpegInstallFailed: "Could not prepare media tools. Check your connection and try again.",
+        mediaTools: "Media tools",
+        videoDownload: "Video downloads",
+        textReading: "Local text reading",
+        browserLogin: "Browser sign-in",
         cloudDisconnected: "Not connected",
         freeBanner: "Check whether your provider offers a free allowance.",
         siteCn: "China Site · Invite Sign-up",
@@ -1053,19 +1006,18 @@ _HTML_TEMPLATE = """<!doctype html>
         testConn: "Test Connection",
         testing: "Testing...",
         clearKey: "Clear",
-        creditNote: "Starter credits included on eligible sign-ups",
         envKeyNote: "Currently using an environment variable API key.",
-        cloudTitle: "Cloud Service",
-        openaiCompat: "OpenAI-compatible API",
+        cloudTitle: "Cloud Service (Optional)",
         provider: "Provider",
         baseUrl: "Base URL",
-        asrModel: "Cloud ASR Model",
-        ocrModel: "Cloud OCR Model",
-        useCloudAsr: "Use cloud ASR when API key is configured",
-        useCloudOcr: "Enable cloud OCR (reads text inside video frames)",
+        asrModel: "Cloud Speech Model",
+        ocrModel: "Cloud Text Reading Model",
+        useCloudAsr: "Use cloud for speech transcription when captions are missing",
+        useCloudOcr: "Use cloud when reading on-screen text",
+        cloudNeedsKey: "Local transcription and text reading work out of the box. Save an API key below only if you prefer cloud processing.",
         saveCloud: "Save Cloud Config",
         localTitle: "Local Models",
-        localAsrLabel: "Speech Recognition (faster-whisper)",
+        localAsrLabel: "Speech Recognition",
         customModel: "Custom model ID or local directory",
         selectModel: "Select",
         downloadModel: "Download",
@@ -1074,14 +1026,18 @@ _HTML_TEMPLATE = """<!doctype html>
         cachedYes: "Ready",
         cachedNo: "Model download required",
         asrDisabled: "Local recognition is off",
-        enableAsr: "Enable local speech",
+        enableAsr: "Install local speech and download model",
+        asrSetupUnavailable: "Local speech setup is unavailable here. You can connect cloud speech in Cloud settings.",
         asrInstallFailed: "Could not enable local recognition. Check your connection and try again.",
-        localOcrLabel: "Local Frame Text (RapidOCR)",
-        ocrBuiltin: "Built-in",
+        ocrSystem: "On-screen text reading: Ready (System built-in)",
+        ocrHighAccuracy: "On-screen text reading: Ready (High accuracy)",
+        ocrNotReady: "On-screen text reading: Not ready (install in Environment Check)",
         accountsTitle: "Platform Accounts (Optional)",
         accountsNote: "YouTube and local video files work without any account login.",
         biliTitle: "Bilibili",
+        biliValue: "Sign in to read your favorites, history, and subtitles that require login.",
         dyTitle: "Douyin",
+        dyValue: "Sign in to read your works, favorites, and likes, and reduce verification prompts during search.",
         loggedIn: "Signed in",
         loggedOut: "Not signed in",
         startQr: "Scan QR to Sign In",
@@ -1098,7 +1054,7 @@ _HTML_TEMPLATE = """<!doctype html>
         spBoth: "YouTube + Bilibili",
         douyinSearch: "Include Douyin when searching across platforms (requires Douyin login)",
         cacheExpire: "Auto-free cached video media & frames after",
-        daysUnit: "days (transcripts & OCR stay searchable)",
+        daysUnit: "days (transcripts and on-screen text stay searchable)",
         cacheLimit: "Cap media cache size at",
         gbUnit: "GB",
         savePrefs: "Save Preferences",
@@ -1120,20 +1076,23 @@ _HTML_TEMPLATE = """<!doctype html>
         footerGithub: "GitHub",
       },
       zh: {
-        subtitle: "环境检查、云模型、本机模型、B 站/抖音登录、检索缓存与 MCP 配置。",
+        subtitle: "环境检查、本机模型、可选云端服务、平台账号与偏好。",
         envTitle: "环境检查",
         recheck: "重新检测",
-        installOcr: "安装本机 OCR",
-        installBrowser: "安装浏览器组件",
+        installOcr: "安装本机画面识字",
+        installBrowser: "准备浏览器登录",
         installing: "正在安装…",
         extraInstallTemporary: "当前通过 uvx 临时运行。本机组件需单独安装，请复制并运行所需命令。",
         extraInstallUnavailable: "当前环境无法从设置页安装本机组件，请复制并运行所需命令。",
-        extraInstallCloud: "云端语音识别和 OCR 配置后即可使用，无需安装本机组件。",
+        extraInstallCloud: "也可在下方配置云端转写与识字。",
         extraInstallFailed: "无法安装本机组件，请检查网络后重试。",
         installFfmpeg: "准备音视频组件",
-        ffmpegGuide: "首次需要处理音视频时会自动准备 FFmpeg，也可在此提前准备。",
-        ffmpegInstallFailed: "无法准备音视频组件，请检查网络或 FFmpeg 配置后重试。",
-        getKeyTitle: "获取 API Key",
+        ffmpegGuide: "首次处理音视频时会自动准备所需组件，也可在此提前准备。",
+        ffmpegInstallFailed: "无法准备音视频组件，请检查网络后重试。",
+        mediaTools: "音视频处理",
+        videoDownload: "视频下载",
+        textReading: "本机画面识字",
+        browserLogin: "浏览器登录",
         cloudDisconnected: "尚未连接",
         freeBanner: "可查看服务商提供的免费额度",
         siteCn: "国内站 · 邀请注册",
@@ -1145,19 +1104,18 @@ _HTML_TEMPLATE = """<!doctype html>
         testConn: "测试连接",
         testing: "测试中…",
         clearKey: "清除",
-        creditNote: "国内站注册可获得赠金",
         envKeyNote: "当前使用的是系统环境变量中的 Key。",
-        cloudTitle: "云端服务",
-        openaiCompat: "兼容 OpenAI 接口",
+        cloudTitle: "云端服务（可选）",
         provider: "服务商",
         baseUrl: "Base URL",
-        asrModel: "云端语音模型（ASR）",
-        ocrModel: "云端识字模型（OCR）",
-        useCloudAsr: "配置 Key 后优先使用云端语音转写",
-        useCloudOcr: "启用云端画面识字（OCR）",
+        asrModel: "云端语音模型",
+        ocrModel: "云端识字模型",
+        useCloudAsr: "无字幕视频优先使用云端转写",
+        useCloudOcr: "精读画面文字时使用云端识字",
+        cloudNeedsKey: "本机已可直接完成转写与识字；如需改用云端接口，先保存 API Key 后即可开启。",
         saveCloud: "保存云端配置",
         localTitle: "本机模型",
-        localAsrLabel: "语音转写（faster-whisper）",
+        localAsrLabel: "语音转写",
         customModel: "自定义模型 ID 或本地目录",
         selectModel: "选用",
         downloadModel: "下载模型",
@@ -1166,14 +1124,18 @@ _HTML_TEMPLATE = """<!doctype html>
         cachedYes: "可用",
         cachedNo: "已启用，需下载模型",
         asrDisabled: "尚未启用本地识别",
-        enableAsr: "启用本地识别",
+        enableAsr: "启用本地识别并下载模型",
+        asrSetupUnavailable: "此处暂时无法启用本地识别，可前往云端设置连接语音识别服务。",
         asrInstallFailed: "无法启用本地识别，请检查网络后重试。",
-        localOcrLabel: "本机画面识字（RapidOCR）",
-        ocrBuiltin: "内置默认",
+        ocrSystem: "本机画面识字：已就绪（系统内置）",
+        ocrHighAccuracy: "本机画面识字：已就绪（本地高精度）",
+        ocrNotReady: "本机画面识字：未就绪（可在环境检查中安装）",
         accountsTitle: "平台账号（可选）",
         accountsNote: "YouTube 链接与本地视频无需登录任何账号即可直接使用。",
         biliTitle: "B 站",
+        biliValue: "登录后可读取你的收藏夹、历史记录，并获取需要登录的官方字幕。",
         dyTitle: "抖音",
+        dyValue: "登录后可读取你的作品、收藏与喜欢列表，并减少搜索时的验证中断。",
         loggedIn: "已登录",
         loggedOut: "未登录",
         startQr: "扫码登录",
@@ -1214,10 +1176,10 @@ _HTML_TEMPLATE = """<!doctype html>
     };
 
     const TIER_EN = {
-      low: { label: "Starter", size: "~145 MB", note: "Fastest on older laptops/mini PCs." },
-      mid: { label: "Balanced", size: "~464 MB", note: "Recommended default: good accuracy & speed." },
-      high: { label: "High", size: "~1.5 GB", note: "Long courses/meetings; faster with GPU." },
-      enterprise: { label: "Max", size: "~3 GB", note: "Multilingual archival; GPU recommended." },
+      fast: { label: "Fast Default", size: "~229 MB", cpu: "4 cores", note: "Fast transcription for Chinese, English, Japanese, Korean, and Cantonese." },
+      en_pro: { label: "English & EU Pro", size: "~640 MB", cpu: "6 cores / 8 GB", note: "Fast, accurate transcription for English and 25 European languages." },
+      multi: { label: "99-Language Turbo", size: "~989 MB", cpu: "6–8 cores / 8 GB", note: "Fast, accurate transcription across 99 languages, including less common ones." },
+      zh_pro: { label: "ZH / ZH-EN Pro", size: "~1.66 GB", cpu: "8 cores / 16 GB", note: "High accuracy for Chinese and mixed Chinese-English technical terms." },
     };
 
     function detectLang(defaultLang) {
@@ -1235,7 +1197,7 @@ _HTML_TEMPLATE = """<!doctype html>
       customModel: "",
       biliQr: null,
       biliKey: "",
-      msg: { cloud: null, models: null, accounts: null, prefs: null, env: null },
+      msg: { cloud: null, models: null, accounts: null, douyin: null, prefs: null, env: null },
       busy: {},
     };
 
@@ -1280,7 +1242,7 @@ _HTML_TEMPLATE = """<!doctype html>
         cacheLimitEnabled: u.cacheLimitEnabled !== false,
         cacheLimitGb: Number(u.cacheLimitGb || 20),
       };
-      appState.customModel = ((data.models || {}).asr || {}).selected || "small";
+      appState.customModel = ((data.models || {}).asr || {}).selected || "sensevoice";
     }
 
     async function refreshState() {
@@ -1292,7 +1254,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
     function msgHtml(item) {
       if (!item) return "";
-      return `<div class="msg ${esc(item.kind || "ok")}">${esc(item.text)}</div>`;
+      return `<div class="msg ${esc(item.kind || "ok")}">${esc(item.key ? t(item.key) : item.text)}</div>`;
     }
 
     function render() {
@@ -1302,7 +1264,6 @@ _HTML_TEMPLATE = """<!doctype html>
 
       const checks = {};
       for (const c of (d.doctor && d.doctor.checks) || []) checks[c.name] = c;
-      const pyCheck = checks.python || { ok: true, detail: "" };
       const ffReady = Boolean(checks.ffmpeg?.ok && checks.ffprobe?.ok);
       const ytCheck = checks.yt_dlp_python || checks["yt-dlp"] || { ok: false };
       const ocrCheck = checks.rapidocr || { ok: false };
@@ -1312,8 +1273,10 @@ _HTML_TEMPLATE = """<!doctype html>
       const pd = appState.prefsDraft || {};
       const models = d.models || {};
       const asr = models.asr || {};
+      const asrExtra = asr.extra || "asr";
       const asrState = !asr.runtime_available ? "asrDisabled" : asr.usable ? "cachedYes" : "cachedNo";
       const ocr = models.ocr || {};
+      const ocrState = !ocr.available ? "ocrNotReady" : ocr.zero_install ? "ocrSystem" : "ocrHighAccuracy";
       const bili = d.bilibili || {};
       const dy = d.douyin || {};
       const instTask = (d.tasks && d.tasks.install) || {};
@@ -1338,16 +1301,18 @@ _HTML_TEMPLATE = """<!doctype html>
 
       const pill = (ok, label) => `<span class="badge ${ok ? "ok" : "warn"}">${ok ? "●" : "○"} ${esc(label)}</span>`;
       const tierCards = (models.tiers || []).map((tier) => {
-        const selected = asr.selected === tier.model;
+        const selected = asr.selected === tier.model || models.tier === tier.id;
         const enMeta = TIER_EN[tier.id] || {};
         const label = appState.lang === "zh" ? tier.label : (enMeta.label || tier.label);
         const size = appState.lang === "zh" ? tier.size : (enMeta.size || tier.size);
         const note = appState.lang === "zh" ? tier.note : (enMeta.note || tier.note);
-        return `<div class="tier ${selected ? "selected" : ""}" data-select-model="${esc(tier.model)}">
-          <div class="tier-name">${esc(tier.model)} · ${esc(label)}</div>
-          <div class="tier-meta">${esc(size)}</div>
-          <div class="tier-meta">${esc(note)}</div>
-        </div>`;
+        const cpu = appState.lang === "zh" ? tier.cpu_short : (enMeta.cpu || tier.cpu_short);
+        return `<button type="button" class="tier ${selected ? "selected" : ""}" data-select-model="${esc(tier.model)}" aria-pressed="${selected}" ${mdlTask.running ? "disabled" : ""}>
+          <span class="tier-name">${esc(label)}</span>
+          <span class="tier-meta">${esc(tier.model)} · ${esc(size)}</span>
+          <span class="tier-meta">${esc(cpu)}</span>
+          <span class="tier-meta tier-note">${esc(note)}</span>
+        </button>`;
       }).join("");
 
       root.innerHTML = `
@@ -1368,12 +1333,11 @@ _HTML_TEMPLATE = """<!doctype html>
             <button id="btn-recheck">${esc(t("recheck"))}</button>
           </div>
           <div class="pills">
-            ${pill(pyCheck.ok, "Python " + (pyCheck.detail || ""))}
             ${pill(true, "Video2Agent " + d.version)}
-            ${pill(ffReady, ffReady ? "FFmpeg OK" : "FFmpeg Missing")}
-            ${pill(ytCheck.ok, ytCheck.ok ? "yt-dlp OK" : "yt-dlp Missing")}
-            ${pill(ocrCheck.ok, ocrCheck.ok ? "Local OCR OK" : "Local OCR Optional")}
-            ${pill(pwCheck.ok, pwCheck.ok ? "Playwright OK" : "Playwright Optional")}
+            ${pill(ffReady, t("mediaTools"))}
+            ${pill(ytCheck.ok, t("videoDownload"))}
+            ${pill(Boolean(ocr.available), t("textReading"))}
+            ${pill(pwCheck.ok, t("browserLogin"))}
           </div>
           <div class="row">
             ${!ffReady ? `<button id="btn-install-ffmpeg" ${instTask.running ? "disabled" : ""}>${esc(instTask.running && instTask.component === "ffmpeg" ? t("installing") : t("installFfmpeg"))}</button>` : ""}
@@ -1387,77 +1351,72 @@ _HTML_TEMPLATE = """<!doctype html>
 
         <div class="card">
           <div class="card-head">
-            <span class="card-title" id="cloud">${esc(t("getKeyTitle"))}</span>
-            <span class="badge ${cloud.configured ? "ok" : "warn"}">${cloud.configured ? esc(appState.lang === "zh" ? "已配置 · ****" + (cloud.last4 || "") : "Configured · ****" + (cloud.last4 || "")) : esc(t("cloudDisconnected"))}</span>
+            <span class="card-title" id="models">${esc(t("localTitle"))}</span>
+            <span class="badge ${asr.usable ? "ok" : "warn"}">${esc(asr.selected || "sensevoice")} · ${esc(t(asrState))}</span>
           </div>
-          <div class="hint" style="font-weight:600;color:var(--text)">${esc(t("freeBanner"))}</div>
+          <div class="hint">${esc(t("localAsrLabel"))}</div>
+          <div class="tiers">${tierCards}</div>
           <div class="row">
-            <a class="btn primary" href="${esc(cloud.invite_url || "https://cloud.siliconflow.cn/i/gFnkeTR4")}" target="_blank" rel="noreferrer noopener">${esc(t("siteCn"))}</a>
-            <a class="btn" href="${esc(cloud.international_url || "https://www.siliconflow.com")}" target="_blank" rel="noreferrer noopener">${esc(t("siteIntl"))}</a>
+            <input id="inp-local-model" type="text" value="${esc(appState.customModel)}" placeholder="${esc(t("customModel"))}" style="flex:1;min-width:180px">
+            <button id="btn-select-model" ${mdlTask.running ? "disabled" : ""}>${esc(t("selectModel"))}</button>
+            ${asr.runtime_available
+              ? `<button id="btn-download-model" class="primary" ${mdlTask.running ? "disabled" : ""}>${esc(mdlTask.running ? t("downloading") : t("downloadModel"))}</button>`
+              : extrasBlocked ? "" : `<button id="btn-enable-asr" class="primary" ${instTask.running || mdlTask.running ? "disabled" : ""}>${esc(mdlTask.running ? t("installing") : t("enableAsr"))}</button>`}
+            <button id="btn-uninstall-model" ${!asr.cached || mdlTask.running ? "disabled" : ""}>${esc(t("uninstallModel"))}</button>
           </div>
-          <div class="row">
-            <input id="inp-cloud-key" type="password" value="${esc(appState.keyInput)}" placeholder="${esc(cloud.configured ? t("keyPlaceholderSaved") : t("keyPlaceholderNew"))}" autocomplete="new-password" style="flex:1;min-width:190px">
-            <button id="btn-save-key" ${appState.busy.key ? "disabled" : ""}>${esc(appState.busy.key ? t("saving") : t("saveKey"))}</button>
-            <button id="btn-test-cloud" ${appState.busy.test || !cloud.configured ? "disabled" : ""}>${esc(appState.busy.test ? t("testing") : t("testConn"))}</button>
-            <button id="btn-clear-key" ${!cloud.configured || cloud.source === "env" ? "disabled" : ""}>${esc(t("clearKey"))}</button>
-          </div>
-          <div class="hint">${esc(t("creditNote"))}</div>
-          ${cloud.source === "env" ? `<div class="hint">${esc(t("envKeyNote"))}</div>` : ""}
-          ${msgHtml(appState.msg.cloud)}
+          ${!asr.runtime_available && extrasBlocked ? (extraInstallHint([asrExtra]) || `<div class="hint">${esc(t("asrSetupUnavailable"))}</div>`) : ""}
+          <div class="hint">${esc(t(ocrState))}</div>
+          ${msgHtml(appState.msg.models)}
         </div>
 
         <div class="card neutral">
           <div class="card-head">
-            <span class="card-title">${esc(t("cloudTitle"))}</span>
-            <span class="badge">${esc(t("openaiCompat"))}</span>
+            <span class="card-title" id="cloud">${esc(t("cloudTitle"))}</span>
+            <span class="badge ${cloud.configured ? "ok" : "warn"}">${cloud.configured ? esc(appState.lang === "zh" ? "已配置 · ****" + (cloud.last4 || "") : "Configured · ****" + (cloud.last4 || "")) : esc(t("cloudDisconnected"))}</span>
           </div>
           <div class="grid2">
             <div>
-              <label class="field">${esc(t("provider"))}</label>
+              <label class="field" for="sel-provider">${esc(t("provider"))}</label>
               <select id="sel-provider">
                 ${presets.map((p) => `<option value="${esc(p.id)}" ${cd.provider === p.id ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
               </select>
             </div>
             <div>
-              <label class="field">${esc(t("baseUrl"))}</label>
+              <label class="field" for="inp-base-url">${esc(t("baseUrl"))}</label>
               <input id="inp-base-url" type="url" value="${esc(cd.base_url || "")}" placeholder="https://api.example.com/v1">
             </div>
             <div>
-              <label class="field">${esc(t("asrModel"))}</label>
+              <label class="field" for="inp-cloud-asr">${esc(t("asrModel"))}</label>
               <input id="inp-cloud-asr" type="text" value="${esc(cd.asr_model || "")}">
             </div>
             <div>
-              <label class="field">${esc(t("ocrModel"))}</label>
+              <label class="field" for="inp-cloud-ocr">${esc(t("ocrModel"))}</label>
               <input id="inp-cloud-ocr" type="text" value="${esc(cd.ocr_model || "")}">
             </div>
           </div>
-          <div class="row">
-            <label class="check"><input id="chk-cloud-asr" type="checkbox" ${cd.asr_enabled !== false ? "checked" : ""}> ${esc(t("useCloudAsr"))}</label>
-            <label class="check"><input id="chk-cloud-ocr" type="checkbox" ${cd.ocr_enabled ? "checked" : ""}> ${esc(t("useCloudOcr"))}</label>
+          <div class="cloud-switches${cloud.configured ? "" : " inactive"}">
+            <label class="check"><input id="chk-cloud-asr" type="checkbox" ${!cloud.configured ? "disabled" : cd.asr_enabled !== false ? "checked" : ""}> ${esc(t("useCloudAsr"))}</label>
+            <label class="check"><input id="chk-cloud-ocr" type="checkbox" ${!cloud.configured ? "disabled" : cd.ocr_enabled ? "checked" : ""}> ${esc(t("useCloudOcr"))}</label>
           </div>
           <div class="row">
             <button id="btn-save-cloud" class="primary">${esc(t("saveCloud"))}</button>
           </div>
-        </div>
-
-        <div class="card neutral">
-          <div class="card-head">
-            <span class="card-title" id="models">${esc(t("localTitle"))}</span>
-            <span class="badge ${asr.usable ? "ok" : "warn"}">${esc(asr.selected || "small")} · ${esc(t(asrState))}</span>
+          <div class="cloud-key">
+            ${!cloud.configured ? `<div class="hint">${esc(t("cloudNeedsKey"))}</div>` : ""}
+            <div class="row">
+              <input id="inp-cloud-key" type="password" value="${esc(appState.keyInput)}" placeholder="${esc(cloud.configured ? t("keyPlaceholderSaved") : t("keyPlaceholderNew"))}" aria-label="API Key" autocomplete="new-password" style="flex:1;min-width:190px">
+              <button id="btn-save-key" ${appState.busy.key ? "disabled" : ""}>${esc(appState.busy.key ? t("saving") : t("saveKey"))}</button>
+              <button id="btn-test-cloud" ${appState.busy.test || !cloud.configured ? "disabled" : ""}>${esc(appState.busy.test ? t("testing") : t("testConn"))}</button>
+              <button id="btn-clear-key" ${!cloud.configured || cloud.source === "env" ? "disabled" : ""}>${esc(t("clearKey"))}</button>
+            </div>
+            ${cloud.source === "env" ? `<div class="hint">${esc(t("envKeyNote"))}</div>` : ""}
+            <div class="row">
+              <a class="btn" href="${esc(cloud.invite_url || "https://cloud.siliconflow.cn/i/gFnkeTR4")}" target="_blank" rel="noreferrer noopener">${esc(t("siteCn"))}</a>
+              <a class="btn" href="${esc(cloud.international_url || "https://www.siliconflow.com")}" target="_blank" rel="noreferrer noopener">${esc(t("siteIntl"))}</a>
+              <span class="hint" style="margin:0">${esc(t("freeBanner"))}</span>
+            </div>
           </div>
-          <div class="hint">${esc(t("localAsrLabel"))}</div>
-          <div class="tier-list">${tierCards}</div>
-          <div class="row">
-            <input id="inp-local-model" type="text" value="${esc(appState.customModel)}" placeholder="${esc(t("customModel"))}" style="flex:1;min-width:180px">
-            <button id="btn-select-model">${esc(t("selectModel"))}</button>
-            ${asr.runtime_available
-              ? `<button id="btn-download-model" class="primary" ${mdlTask.running ? "disabled" : ""}>${esc(mdlTask.running ? t("downloading") : t("downloadModel"))}</button>`
-              : extrasBlocked ? "" : `<button id="btn-enable-asr" class="primary" ${instTask.running ? "disabled" : ""}>${esc(instTask.running && instTask.component === "asr" ? t("installing") : t("enableAsr"))}</button>`}
-            <button id="btn-uninstall-model" ${!asr.cached || mdlTask.running ? "disabled" : ""}>${esc(t("uninstallModel"))}</button>
-          </div>
-          ${!asr.runtime_available ? extraInstallHint(["asr"]) : ""}
-          <div class="hint">${esc(t("localOcrLabel"))}: ${ocr.available ? esc((ocr.engine || "RapidOCR") + " · " + (ocr.selected === "builtin" ? t("ocrBuiltin") : (ocr.config_path || "Custom"))) : esc(t("installOcr"))}</div>
-          ${msgHtml(appState.msg.models)}
+          ${msgHtml(appState.msg.cloud)}
         </div>
 
         <div class="card neutral">
@@ -1471,6 +1430,7 @@ _HTML_TEMPLATE = """<!doctype html>
                 <span class="card-title">${esc(t("biliTitle"))}</span>
                 <span class="badge ${bili.logged_in ? "ok" : "warn"}">${bili.logged_in ? esc(t("loggedIn") + (bili.nickname ? " · " + bili.nickname : (bili.uid ? " · " + bili.uid : ""))) : esc(t("loggedOut"))}</span>
               </div>
+              <div class="hint">${esc(t("biliValue"))}</div>
               <div class="row">
                 <button id="btn-bili-start">${esc(t("startQr"))}</button>
                 <button id="btn-bili-logout" ${!bili.logged_in ? "disabled" : ""}>${esc(t("logout"))}</button>
@@ -1482,11 +1442,12 @@ _HTML_TEMPLATE = """<!doctype html>
                 <span class="card-title">${esc(t("dyTitle"))}</span>
                 <span class="badge ${dy.logged_in ? "ok" : "warn"}">${dy.logged_in ? esc(t("loggedIn")) : esc(t("loggedOut"))}</span>
               </div>
+              <div class="hint">${esc(t("dyValue"))}</div>
               <div class="row">
-                <button id="btn-dy-start" ${dyTask.running ? "disabled" : ""}>${esc(dyTask.running ? t("dyLoggingIn") : t("dyLoginBtn"))}</button>
-                <button id="btn-dy-logout" ${!dy.logged_in || dyTask.running ? "disabled" : ""}>${esc(t("logout"))}</button>
+                <button id="btn-dy-start" ${appState.busy.douyin || dyTask.running ? "disabled" : ""}>${esc(appState.busy.douyin || dyTask.running ? t("dyLoggingIn") : t("dyLoginBtn"))}</button>
+                <button id="btn-dy-logout" ${!dy.logged_in || appState.busy.douyin || dyTask.running ? "disabled" : ""}>${esc(t("logout"))}</button>
               </div>
-              <div class="hint">${esc(t("dyHint"))}</div>
+              ${msgHtml(appState.msg.douyin)}
             </div>
           </div>
           ${msgHtml(appState.msg.accounts)}
@@ -1572,7 +1533,9 @@ _HTML_TEMPLATE = """<!doctype html>
         render();
       };
 
-      const installFailure = (component) => t({ asr: "asrInstallFailed", ffmpeg: "ffmpegInstallFailed" }[component] || "extraInstallFailed");
+      const speechExtra = (component) => component === "asr" || component === "fast-asr";
+      const installFailure = (component) => t(speechExtra(component) ? "asrInstallFailed"
+        : component === "ffmpeg" ? "ffmpegInstallFailed" : "extraInstallFailed");
       const pollInstall = async () => {
         const res = await api("/api/env/install/status");
         appState.data.tasks.install = res.task;
@@ -1583,7 +1546,7 @@ _HTML_TEMPLATE = """<!doctype html>
           setTimeout(pollInstall, 1500);
         } else {
           const component = res.task?.component;
-          appState.msg[component === "asr" ? "models" : "env"] = res.task?.ok
+          appState.msg[speechExtra(component) ? "models" : "env"] = res.task?.ok
             ? { kind: "ok", text: t("savedOk") }
             : { kind: "err", text: installFailure(component) };
           render();
@@ -1592,7 +1555,7 @@ _HTML_TEMPLATE = """<!doctype html>
 
       for (const [id, component, panel] of [
         ["btn-install-ffmpeg", "ffmpeg", "env"], ["btn-install-ocr", "ocr", "env"],
-        ["btn-install-browser", "browser", "env"], ["btn-enable-asr", "asr", "models"],
+        ["btn-install-browser", "browser", "env"],
       ]) {
         const button = byId(id);
         if (!button) continue;
@@ -1671,10 +1634,16 @@ _HTML_TEMPLATE = """<!doctype html>
 
       document.querySelectorAll("[data-select-model]").forEach((el) => {
         el.onclick = async () => {
+          if (appState.data.tasks?.model?.running) return;
           const m = el.getAttribute("data-select-model");
           appState.customModel = m;
-          const res = await api("/api/models/select", { body: { model: m } });
-          appState.data.models = res.models;
+          try {
+            const res = await api("/api/models/select", { body: { model: m } });
+            appState.data.models = res.models;
+            appState.msg.models = null;
+          } catch (err) {
+            appState.msg.models = { kind: "err", text: err.message };
+          }
           render();
         };
       });
@@ -1700,18 +1669,21 @@ _HTML_TEMPLATE = """<!doctype html>
         } else {
           appState.msg.models = res.task && res.task.ok
             ? { kind: "ok", text: t("savedOk") }
-            : { kind: "err", text: [res.task?.error?.message, res.task?.error?.remedy].filter(Boolean).join(" ") || "Download failed" };
+            : { kind: "err", text: t("asrInstallFailed") };
           render();
         }
       };
-      if (byId("btn-download-model")) {
-        byId("btn-download-model").onclick = async () => {
+      for (const [id, endpoint] of [["btn-enable-asr", "setup"], ["btn-download-model", "download"]]) {
+        const button = byId(id);
+        if (!button) continue;
+        button.onclick = async () => {
+          button.disabled = true;
           appState.msg.models = null;
           try {
-            await api("/api/models/download", { body: { model: appState.customModel } });
+            await api("/api/models/" + endpoint, { body: { model: appState.data.models?.asr?.selected } });
             await pollModel();
           } catch (err) {
-            appState.msg.models = { kind: "err", text: err.message };
+            appState.msg.models = { kind: "err", text: t("asrInstallFailed") };
             render();
           }
         };
@@ -1719,7 +1691,7 @@ _HTML_TEMPLATE = """<!doctype html>
       byId("btn-uninstall-model").onclick = async () => {
         if (!window.confirm(t("confirmUninstall"))) return;
         try {
-          const res = await api("/api/models/uninstall", { body: { model: appState.customModel } });
+          const res = await api("/api/models/uninstall", { body: { model: appState.data.models?.asr?.selected } });
           appState.data.models = res.models;
           appState.msg.models = { kind: "ok", text: t("savedOk") };
         } catch (err) {
@@ -1776,32 +1748,41 @@ _HTML_TEMPLATE = """<!doctype html>
       };
 
       const pollDouyin = async () => {
-        const res = await api("/api/douyin/status");
-        appState.data.douyin = res.douyin;
-        if (res.douyin && res.douyin.task && res.douyin.task.running) {
-          render();
-          setTimeout(pollDouyin, 2000);
-        } else {
-          if (res.douyin && res.douyin.task && res.douyin.task.error) {
-            appState.msg.accounts = { kind: "err", text: res.douyin.task.error };
+        try {
+          const res = await api("/api/douyin/status");
+          appState.data.douyin = res.douyin;
+          if (res.douyin?.task?.running) {
+            render();
+            setTimeout(pollDouyin, 2000);
+            return;
           }
-          render();
+          const error = res.douyin?.task?.error;
+          appState.msg.douyin = error ? { kind: "err", text: error } : null;
+        } catch (err) {
+          appState.msg.douyin = { kind: "err", text: err.message };
         }
+        appState.busy.douyin = false;
+        render();
       };
       byId("btn-dy-start").onclick = async () => {
-        appState.msg.accounts = null;
+        appState.busy.douyin = true;
+        appState.msg.douyin = { key: "dyHint", kind: "warn" };
+        render();
         try {
           await api("/api/douyin/start", { body: {} });
-          pollDouyin();
         } catch (err) {
-          appState.msg.accounts = { kind: "err", text: err.message };
+          appState.busy.douyin = false;
+          appState.msg.douyin = { kind: "err", text: err.message };
           render();
+          return;
         }
+        await pollDouyin();
       };
       byId("btn-dy-logout").onclick = async () => {
         if (!window.confirm(t("confirmLogout"))) return;
         const res = await api("/api/douyin/logout", { body: {} });
         appState.data.douyin = res.douyin;
+        appState.msg.douyin = null;
         render();
       };
 

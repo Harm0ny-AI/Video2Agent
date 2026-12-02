@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (2026-12-03)
+
+- **Built-in on-screen text reading out of the box.** Windows and macOS now read text from video frames using the system's built-in text recognition with no extra download required, while keeping optional high-accuracy local and cloud recognition available in Settings.
+- **Faster, lighter local speech recognition in 4 clear tiers.** Switches the default offline speech model to SenseVoice (~230 MB, CPU-friendly for Chinese, English, Japanese, Korean, and Cantonese), joined by Parakeet v3 (~640 MB, English & European languages), Whisper Turbo (~1.0 GB, general multilingual), and FireRedASR (~1.7 GB, high-accuracy Chinese). Existing cached Whisper models continue to work automatically.
+- **One-step local speech setup and two-choice guidance.** Install the local speech runtime and default model in one step (`video2agent models setup`, Settings UI, DSH plugin, or MCP). When an uncaptioned video needs speech recognition, the agent answers with what it can first and then asks whether you prefer one-step local setup or opening Settings to configure cloud speech.
+- **Zero-download chapters, playlists, comments, and danmaku.** Preview Bilibili multi-part episodes and collections, YouTube chapters and playlists, and (when requested) pinned/top comments and Bilibili danmaku highlights without downloading the video first.
+- **Region-focused UI & motion inspection.** `perceive` now supports focusing on a specific screen region (`--roi`) to measure small indicators or spinners, comparing before/after recordings (`--compare`), and cropping the full connected region around visual events such as toast messages.
+- **Persistent Douyin sign-in.** Stores your Douyin sign-in in a dedicated profile so sessions survive restarts without repeated QR scans, and removes the saved session cleanly on sign-out.
+- **Cleaner bilingual Settings UI.** Places Local Recognition ahead of optional Cloud Service, aligns the 4 local speech tiers in a single row, uses plain status labels for on-screen text reading, disables cloud switches until an API key is saved, and clarifies what Bilibili and Douyin sign-in unlocks.
+
 ## 0.4.2 (2026-12-01)
 
 - **More reliable Douyin search and login verification.** Waits cleanly for delayed verification prompts to finish rendering, preserves search results and sign-in state after you complete verification, reopens the QR login dialog once verification succeeds, and prevents a signed-out account from being restored during search.

@@ -147,6 +147,12 @@ class McpProtocolUnitTests(unittest.TestCase):
             self.assertIn("annotations", tool)
             self.assertIs(tool["inputSchema"].get("additionalProperties"), False)
         ingest_tool = next(t for t in tools if t["name"] == "video_ingest")
+        settings_tool = next(t for t in tools if t["name"] == "video_settings")
+        for field in ("asr_model", "model"):
+            desc = settings_tool["inputSchema"]["properties"][field]["description"]
+            self.assertIn("sensevoice", desc)
+            self.assertIn("parakeet-v3, whisper-turbo, firered-asr", desc)
+            self.assertIn("custom Whisper model", desc)
         self.assertTrue(ingest_tool["annotations"]["readOnlyHint"])
         self.assertTrue(ingest_tool["annotations"]["idempotentHint"])
         media = ingest_tool["inputSchema"]["properties"]["media"]
@@ -154,6 +160,13 @@ class McpProtocolUnitTests(unittest.TestCase):
         self.assertEqual(media["default"], "auto")
         discover_tool = next(t for t in tools if t["name"] == "video_discover")
         self.assertIn("sort", discover_tool["inputSchema"]["properties"])
+        for key in ("community", "playlist"):
+            prop = discover_tool["inputSchema"]["properties"][key]
+            self.assertEqual(prop["type"], "boolean")
+            self.assertIs(prop["default"], False)
+        perceive_tool = next(t for t in tools if t["name"] == "video_perceive")
+        for key in ("roi", "compare_video_id"):
+            self.assertEqual(perceive_tool["inputSchema"]["properties"][key]["type"], "string")
 
         prompts_resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})
         assert prompts_resp is not None
@@ -252,6 +265,31 @@ class McpProtocolUnitTests(unittest.TestCase):
             self.assertFalse(digest.call_args.kwargs["include_image"])
             self.assertEqual([block["type"] for block in result["content"]], ["text"])
             self.assertEqual(json.loads(result["content"][0]["text"])["transcript"], ["caption"])
+
+    def test_perceive_dispatches_roi_and_comparison(self) -> None:
+        server = McpServer()
+        cfg = object()
+        payload = {"ok": True, "vpm": 1, "video_id": "vid_before", "compare_video_id": "vid_after"}
+        with (
+            patch.object(server, "_load_cfg", return_value=cfg),
+            patch("video2agent.cli._require_deps"),
+            patch("video2agent.cli.resolve_video_ref", side_effect=["vid_before", "vid_after"]) as resolve,
+            patch("video2agent.perception.perceive", return_value=payload) as perceive,
+        ):
+            resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "video_perceive", "arguments": {
+                    "video_id": "before", "compare_video_id": "after", "roi": "0.2,0.3,0.4,0.5",
+                    "start": "00:01", "fps": 20, "max_frames": 120, "brief": True,
+                }},
+            })
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        self.assertEqual(json.loads(resp["result"]["content"][0]["text"]), payload)
+        self.assertEqual([args.args for args in resolve.call_args_list], [(cfg, "before"), (cfg, "after")])
+        perceive.assert_called_once_with(cfg, "vid_before", start_ms=1000, end_ms=None, fps=20,
+                                         max_frames=120, brief=True, roi="0.2,0.3,0.4,0.5",
+                                         compare_video_id="vid_after")
 
     def test_bilibili_qr_login_returns_inline_png(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,6 +398,24 @@ class McpProtocolUnitTests(unittest.TestCase):
             self.assertEqual(page.status_code, 200)
             self.assertIn("Video2Agent", page.text)
 
+    def test_setup_local_asr_routes_explicit_settings_action(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("video2agent.local_models.setup_local_asr", return_value={"ok": True, "model": "whisper-turbo"}) as setup,
+            patch("video2agent.web_ui.start_ui_server") as open_ui,
+        ):
+            server = McpServer(home=tmp)
+            for args, expected in (({}, ""), ({"model": " whisper-turbo "}, "whisper-turbo")):
+                response = server.handle_message({
+                    "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                    "params": {"name": "video_settings", "arguments": {"action": "setup_local_asr", **args}},
+                })
+                assert response is not None
+                self.assertFalse(response["result"]["isError"], response)
+                self.assertEqual(setup.call_args.kwargs, {"model": expected})
+                self.assertTrue(json.loads(response["result"]["content"][0]["text"])["ok"])
+            open_ui.assert_not_called()
+
     def test_open_ui_reports_real_browser_result_on_first_and_reused_server(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = McpServer(home=tmp)
@@ -391,6 +447,24 @@ class McpProtocolUnitTests(unittest.TestCase):
             data = json.loads(resp["result"]["content"][0]["text"])
             self.assertEqual(data["platform"], "youtube")
             self.assertEqual(data["candidates"][0]["video_id"], "jNQXAC9IVRw")
+
+    def test_video_discover_forwards_url_options(self) -> None:
+        url = "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLdemo"
+        payload = {"kind": "video-link", "comments": {"total": 1}, "playlist": {"total": 2}}
+        with tempfile.TemporaryDirectory() as tmp, patch("video2agent.cli.resolve_info", return_value=payload) as resolve:
+            server = McpServer(home=tmp)
+            resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": {
+                    "name": "video_discover",
+                    "arguments": {"url": url, "community": True, "playlist": True},
+                },
+            })
+            assert resp is not None
+            self.assertFalse(resp["result"]["isError"], resp)
+            self.assertEqual(json.loads(resp["result"]["content"][0]["text"]), payload)
+            self.assertEqual(resolve.call_args.args[1:], (url,))
+            self.assertEqual(resolve.call_args.kwargs, {"community": True, "playlist": True})
 
     def test_video_discover_default_uses_auto_routing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -470,6 +544,7 @@ class McpProtocolUnitTests(unittest.TestCase):
                 "counts": {"transcript_segments": 1},
                 "transcript_preview": [{"t_ms": 1000, "timecode": "00:00:01", "text": "elephants"}],
                 "transcript_preview_truncated": False,
+                "warnings": no_transcript,
             }, False, None),
             ("Bilibili signed out", {
                 "source": {"platform": "bilibili"}, "counts": {"segments": 0}, "warnings": no_transcript,
@@ -483,6 +558,7 @@ class McpProtocolUnitTests(unittest.TestCase):
                 "counts": {"transcript_segments": 0},
             }, False, None),
             ("no audio track", {"counts": {"segments": 0}, "warnings": [{"code": "NO_AUDIO"}]}, False, None),
+            ("deferred media", {"counts": {"segments": 0}, "media_state": "deferred"}, False, None),
         )
         with tempfile.TemporaryDirectory() as tmp:
             server = McpServer(home=tmp)
@@ -518,10 +594,12 @@ class McpProtocolUnitTests(unittest.TestCase):
                         login_status.assert_not_called()
                     else:
                         hint = self.assert_setup_hint(data, section)
-                        self.assertIn("visual frames", hint)
-                        self.assertIn("speech recognition", hint)
+                        self.assertIn("video_settings(action='setup_local_asr', model='sensevoice')", hint)
+                        self.assertIn("~229 MB", hint)
+                        self.assertIn("section='cloud'", hint)
+                        self.assertIn("Never install local speech recognition", hint)
                         if section == "accounts":
-                            self.assertIn("official subtitles", hint)
+                            self.assertIn("official Bilibili subtitles", hint)
                     if overview.get("transcript_preview"):
                         self.assertIn("overview.transcript_preview", data.get("next_step", ""))
 

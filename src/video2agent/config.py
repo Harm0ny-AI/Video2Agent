@@ -14,10 +14,10 @@ from typing import Any
 from .ffmpeg_tools import inspect_tools
 from .util import ensure_dir, human_bytes, which
 
-ASR_SETTINGS_HINT = "请打开设置页（video2agent ui），连接云端识别，或启用本地识别并下载模型。"
+ASR_SETTINGS_HINT = "尚未就绪本地或云端语音识别：可直接启用本地极速识别（约 229 MB，免密钥），或在设置页（video2agent ui）连接云端识别。"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "asr_model": "small",
+    "asr_model": "sensevoice",
     "asr_model_fast": "tiny",
     "asr_device": "auto",
     "asr_compute_type": "int8",
@@ -164,7 +164,13 @@ def disk_usage(path: Path) -> dict[str, int]:
 
 def doctor(cfg: Config | None = None) -> dict[str, Any]:
     from . import cloud
-    from .local_models import asr_runtime_available
+    from .fast_asr import (
+        DEFAULT_MODEL,
+        canonical_fast_asr_model,
+        fast_asr_cache_state,
+        fast_asr_runtime_available,
+    )
+    from .local_models import asr_runtime_available, cached_asr_route
 
     cfg = cfg or load_config()
     checks: list[dict[str, Any]] = []
@@ -184,9 +190,17 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
     ytdlp = which("yt-dlp")
     add("yt-dlp", bool(ytdlp), ytdlp or "not found", "pip install yt-dlp", required=False)
     add("yt_dlp_python", package_available("yt_dlp"), "python package", "pip install yt-dlp", required=False)
-    asr_runtime = asr_runtime_available()
-    add("faster_whisper", asr_runtime, "本地语音识别已启用" if asr_runtime else "尚未启用本地语音识别",
-        "请打开设置页（video2agent ui）启用本地识别。", required=False)
+    selected_model = str(cfg.get("asr_model") or DEFAULT_MODEL)
+    canonical = canonical_fast_asr_model(selected_model)
+    if canonical:
+        asr_runtime = fast_asr_runtime_available(selected_model)
+        runtime_check = "sensevoice" if canonical == "sensevoice" else "fast_asr"
+    else:
+        asr_runtime = asr_runtime_available()
+        runtime_check = "faster_whisper"
+    add(runtime_check, asr_runtime,
+        "本地语音识别已启用" if asr_runtime else "尚未启用本地语音识别",
+        "请在设置中启用本地语音识别。", required=False)
     add("rapidocr", package_available("rapidocr") or package_available("rapidocr_onnxruntime"), "python package", "pip install \"video2agent[ocr]\"", required=False)
     add("numpy", package_available("numpy"), "python package", "pip install numpy", required=False)
     add("pillow", package_available("PIL"), "python package", "pip install Pillow", required=False)
@@ -205,26 +219,33 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
     cloud_asr = cloud.asr_ready(cfg)
     add("cloud_asr", cloud_asr, "已配置云端语音识别" if cloud_asr else "尚未配置云端语音识别",
         "请打开设置页（video2agent ui）连接云端识别。", required=False)
-    add("asr_model", True, str(cfg.get("asr_model")), "请在设置页（video2agent ui）选择本地语音模型。", required=False)
-    # "small" being configured says nothing about whether it is on disk. The
-    # pipeline no longer downloads it implicitly; the user must choose it in
-    # Settings or run the models command.
+    add("asr_model", True, selected_model, "请在设置页（video2agent ui）选择本地语音模型。", required=False)
+    model_cached = False
     try:
         from .text import whisper_cache_state
-        cache = whisper_cache_state(str(cfg.get("asr_model") or "small"))
+
+        cache = fast_asr_cache_state(cfg, selected_model) if canonical else whisper_cache_state(selected_model)
+        model_cached = bool(cache["cached"])
         add(
             "asr_model_cached",
             # A configured model name says nothing about the file being on disk: this
             # used to report ok=True while the model was missing, so doctor was all
             # green and the first silent video then had no transcript.
-            bool(cache["cached"]),
-            f"{cache['model']}: " + (f"{human_bytes(cache['bytes'])} at {cache['path']}" if cache["cached"]
+            model_cached,
+            f"{selected_model}: " + (f"{human_bytes(cache['bytes'])} at {cache['path']}" if cache["cached"]
                                      else "尚未下载"),
             "请打开设置页（video2agent ui）下载本地语音模型，或连接云端识别。",
             required=False,
         )
     except Exception:  # noqa: BLE001 - doctor must never fail on an optional probe
         pass
+    if not (cloud_asr or (asr_runtime and model_cached)):
+        try:
+            _, fallback = cached_asr_route(cfg)
+            if fallback:
+                add("asr_model_fallback", True, f"可使用已下载的本地语音模型 {fallback}。", required=False)
+        except Exception:  # noqa: BLE001 - doctor must never fail on an optional probe
+            pass
     # Bilibili hides CC subtitles from anonymous requests, so this line tells a
     # user whether their cookie export is actually being picked up.
     try:
@@ -313,7 +334,10 @@ def doctor_next_step(checks: list[dict[str, Any]]) -> str:
     failed = next((check for check in checks if check["required"] and not check["ok"]), None)
     if failed:
         return str(failed.get("remedy") or failed["detail"])
-    local_ready = all(by_name.get(name, {}).get("ok") for name in ("faster_whisper", "asr_model_cached"))
+    runtime_ready = any(by_name.get(name, {}).get("ok") for name in ("sensevoice", "fast_asr", "faster_whisper"))
+    local_ready = (runtime_ready and by_name.get("asr_model_cached", {}).get("ok")) or by_name.get(
+        "asr_model_fallback", {},
+    ).get("ok")
     if not local_ready and not by_name.get("cloud_asr", {}).get("ok"):
         return ASR_SETTINGS_HINT
     return "语音识别已就绪，可以开始分析视频。其他选项可在设置页（video2agent ui）调整。"

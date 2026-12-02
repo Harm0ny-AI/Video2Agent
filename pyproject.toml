@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.4.2"
+version = "0.5.0"
 description = "Local-first MCP server & CLI for AI agents to search YouTube, Bilibili, Douyin, and local videos with timecoded frame evidence."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,10 +32,11 @@ Issues = "https://github.com/Harm0ny-AI/Video2Agent/issues"
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.6"]
 asr = ["faster-whisper>=1.0"]
+fast-asr = ["sherpa-onnx>=1.12"]
 # Local OCR is optional: rapidocr-onnxruntime has no Python 3.13 wheel, so keeping
 # it in the core deps made `pip install video2agent` fail on 3.13 machines (the
 # marketplace one-click install then failed with `No matching distribution`).
-# Cloud OCR works without it; local OCR needs `pip install "video2agent[ocr]"`.
+# Cloud OCR and system OCR work without this extra.
 ocr = ["rapidocr>=3.10", "onnxruntime>=1.20"]
 # Optional: Douyin account reads/QR login drive the installed Chrome/Edge through
 # Playwright (the JSON APIs need signatures). No browser download is bundled.

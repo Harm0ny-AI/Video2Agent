@@ -1071,6 +1071,67 @@ expect(narrowMedia.includes('[data-vp-queue-ring-wrap],[data-vp-queue-ring]{widt
   unmount(page)
 }
 
+// Local settings set up the selected model and show system OCR as ready.
+{
+  const tiers = [
+    { id: 'fast', model: 'sensevoice', label: '极速', size: '约 229MB' },
+    { id: 'en_pro', model: 'parakeet-v3', label: '英文', size: '约 640MB' },
+    { id: 'multi', model: 'whisper-turbo', label: '99 语种全能', size: '约 989MB' },
+    { id: 'zh_pro', model: 'firered-asr', label: '中文', size: '约 1.66GB' },
+  ]
+  let selected = tiers[0]
+  const enabled = []
+  let ocr = { available: true, zero_install: true, engine: 'WinRT' }
+  const modelStatus = () => ({
+    ok: true,
+    tiers,
+    tier: selected.id,
+    asr: {
+      selected: selected.model,
+      runtime_available: enabled.some((request) => request.model === selected.model),
+      usable: enabled.some((request) => request.model === selected.model),
+    },
+    ocr,
+  })
+  fetchImpl = async (url, opts) => {
+    if (url.includes('/api/video2agent/models')) {
+      if (opts?.method === 'POST') {
+        const request = JSON.parse(opts.body)
+        if (request.action === 'select') selected = tiers.find((tier) => tier.model === request.model)
+        if (request.action === 'setup-local-asr') enabled.push(request)
+      }
+      return { ok: true, status: 200, json: async () => modelStatus() }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
+  }
+  const page = mount(settingsPage, {})
+  await flush()
+  expect(textOf(page.tree).includes('系统内置'), 'native text reading should use the built-in label')
+  expect(!textOf(page.tree).includes('WinRT'), 'native text reading should hide the engine name')
+  expect(!findByAttr(page.tree, 'data-vp-ocr-missing'), 'native OCR should not show a missing OCR warning')
+  expect(textOf(page.tree).includes('极速 · sensevoice · 约 229MB'), 'the SenseVoice tier should be available in local settings')
+  for (const [index, tier] of tiers.entries()) {
+    const modelSelect = collectByAttr(page.tree, 'value').find((node) => node.type === 'select' && node.props.value === selected.id)
+    modelSelect.props.onChange({ target: { value: tier.id } })
+    await flush()
+    expect(enabled.length === index, 'selecting a tier must not start an install')
+    await findByChildText(page.tree, '启用本地识别并下载模型').props.onClick()
+    await flush()
+    expect(enabled[index]?.model === tier.model, 'setup should use the selected model: ' + tier.model)
+    expect(findByChildText(page.tree, '已下载')?.props.disabled, 'setup should leave the selected model ready')
+  }
+  unmount(page)
+  for (const [available, label] of [[true, '本地高精度（内置）'], [false, '需要先安装本地画面识字']]) {
+    ocr = { available, zero_install: false, engine: 'RapidOCR', model: 'PP-OCRv6' }
+    const ocrPage = mount(settingsPage, {})
+    await flush()
+    const copy = textOf(ocrPage.tree)
+    expect(copy.includes(label), 'text reading availability should show ' + label)
+    expect(!/RapidOCR|PP-OCRv6/.test(copy), 'OCR copy should hide implementation names')
+    unmount(ocrPage)
+  }
+}
+
 // 4b. A failed patch must be retried by the next (unrelated) save: diffing
 // against the optimistic SETTINGS silently dropped it.
 {

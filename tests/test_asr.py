@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from video2agent import cloud, local_models, pipeline
-from video2agent.config import doctor_next_step, load_config
+from video2agent import cloud, fast_asr, local_models, pipeline
+from video2agent.config import doctor, doctor_next_step, load_config
 from video2agent.pipeline import _asr_language_hint
 from video2agent.text import has_kana, transcribe_with_faster_whisper
 from video2agent.util import Video2AgentError
@@ -44,7 +44,7 @@ class OptionalAsrTests(unittest.TestCase):
         with patch.dict(sys.modules, {"faster_whisper": None}), \
              patch.object(local_models, "whisper_cache_state", return_value={"cached": True}), \
              patch.object(local_models, "ocr_engine", return_value=("", None)):
-            result = local_models.status(self.cfg)
+            result = local_models.status(self.cfg, "small")
         self.assertFalse(result["ocr"]["available"])
         self.assertTrue(result["asr"]["cached"])
         self.assertFalse(result["asr"]["runtime_available"])
@@ -57,7 +57,7 @@ class OptionalAsrTests(unittest.TestCase):
                 with patch.object(pipeline, "resolve_source", return_value=self.resolved), \
                      patch.object(pipeline, "extract_audio") as extract, \
                      patch.object(local_models, "asr_runtime_available", return_value=runtime), \
-                     patch.object(pipeline, "whisper_cache_state", return_value={"cached": False}), \
+                     patch.object(local_models, "whisper_cache_state", return_value={"cached": False}), \
                      patch.object(cloud, "asr_ready", return_value=True), \
                      patch.object(cloud, "transcribe", side_effect=failure), \
                      patch.object(pipeline, "transcribe_with_faster_whisper") as local:
@@ -87,6 +87,36 @@ class OptionalAsrTests(unittest.TestCase):
         self.assertIn("语音识别已就绪", doctor_next_step(checks))
         checks[-1]["ok"] = False
         self.assertIn("连接云端识别", doctor_next_step(checks))
+
+    def test_doctor_checks_selected_onnx_factory_and_cache(self):
+        for model, name in (("sensevoice-small", "sensevoice"), ("parakeet", "fast_asr"), ("firered", "fast_asr")):
+            self.cfg.set("asr_model", model)
+            with (
+                self.subTest(model=model),
+                patch.object(fast_asr, "fast_asr_runtime_available", return_value=True) as runtime,
+                patch.object(fast_asr, "fast_asr_cache_state", return_value={
+                    "cached": True, "path": str(self.cfg.home), "bytes": 1,
+                }) as cache,
+            ):
+                checks = {check["name"]: check for check in doctor(self.cfg)["checks"]}
+                self.assertTrue(checks[name]["ok"])
+                self.assertTrue(checks["asr_model_cached"]["ok"])
+                self.assertIn("语音识别已就绪", doctor_next_step([checks[name], checks["asr_model_cached"]]))
+                runtime.assert_called_once_with(model)
+                cache.assert_called_once_with(self.cfg, model)
+
+    def test_doctor_reports_a_ready_whisper_fallback_under_the_new_default(self):
+        with (
+            patch.object(cloud, "asr_ready", return_value=False),
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=False),
+            patch.object(local_models, "asr_runtime_available", return_value=True),
+            patch.object(local_models, "whisper_cache_state", side_effect=lambda model: {"cached": model == "small"}),
+        ):
+            result = doctor(self.cfg)
+        checks = {check["name"]: check for check in result["checks"]}
+        self.assertFalse(checks["sensevoice"]["ok"])
+        self.assertIn("small", checks["asr_model_fallback"]["detail"])
+        self.assertIn("语音识别已就绪", doctor_next_step([checks["asr_model_fallback"]]))
 
 
 class AsrLanguageHintTests(unittest.TestCase):

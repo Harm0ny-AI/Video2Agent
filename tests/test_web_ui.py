@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import requests
 
-from video2agent import web_ui
+from video2agent import local_models, web_ui
 from video2agent.config import load_config
 from video2agent.ui_settings import patch_ui_settings, read_ui_settings
 from video2agent.util import Video2AgentError
@@ -28,8 +28,8 @@ class InstallerTests(unittest.TestCase):
         os.environ.pop("UV_CACHE_DIR", None)
         self.enterContext(patch.object(sys, "executable", str(self.root / "uv" / "tools" / "video2agent" / "python")))
         self.enterContext(patch.object(sys, "prefix", str(self.root / "uv" / "tools" / "video2agent")))
-        self.pip = self.enterContext(patch.object(web_ui.importlib.util, "find_spec", return_value=object()))
-        self.uv = self.enterContext(patch.object(web_ui.shutil, "which", return_value=None))
+        self.pip = self.enterContext(patch.object(local_models.importlib.util, "find_spec", return_value=object()))
+        self.uv = self.enterContext(patch.object(local_models.shutil, "which", return_value=None))
         self.run = self.enterContext(patch.object(web_ui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)))
         self.thread = self.enterContext(patch.object(web_ui.threading, "Thread"))
 
@@ -39,7 +39,7 @@ class InstallerTests(unittest.TestCase):
         return self.controller.install_task_state()
 
     def test_pip_install_uses_current_python(self) -> None:
-        self.assertEqual(web_ui._detect_python_installer()["mode"], "pip")
+        self.assertEqual(local_models.detect_python_installer()["mode"], "pip")
         self.assertTrue(self.finish_install("ocr")["ok"])
         self.pip.assert_called_with("pip")
         self.uv.assert_not_called()
@@ -52,7 +52,7 @@ class InstallerTests(unittest.TestCase):
         self.pip.return_value = None
         uv = str(self.root / "bin" / "uv")
         self.uv.return_value = uv
-        self.assertEqual(web_ui._detect_python_installer()["mode"], "uv_pip")
+        self.assertEqual(local_models.detect_python_installer()["mode"], "uv_pip")
         self.assertTrue(self.finish_install("browser")["ok"])
         self.uv.assert_called_with("uv")
         self.run.assert_called_once_with(
@@ -62,7 +62,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_ephemeral_uvx_blocks_extras_but_prepares_ffmpeg(self) -> None:
         with patch.object(sys, "executable", str(self.root / "Uv" / "CaChe" / "ARCHIVE-v0" / "abc" / "python")):
-            self.assertEqual(web_ui._detect_python_installer(), {
+            self.assertEqual(local_models.detect_python_installer(), {
                 "mode": "ephemeral_uvx", "can_install_python_extras": False, "cmd_prefix": None,
             })
             result = self.controller.start_install("asr")
@@ -88,13 +88,13 @@ class InstallerTests(unittest.TestCase):
         os.environ["UV_CACHE_DIR"] = str(self.root / "nested" / ".." / "custom-cache")
         for directory in ("archive-v1", "Ephemeral-123", "Environments-v2"):
             with self.subTest(directory=directory), patch.object(sys, "prefix", str(custom_cache / directory / "abc")):
-                self.assertEqual(web_ui._detect_python_installer()["mode"], "ephemeral_uvx")
+                self.assertEqual(local_models.detect_python_installer()["mode"], "ephemeral_uvx")
         with patch.object(sys, "prefix", str(self.root / "other-project" / "environments-v2" / "abc")):
-            self.assertEqual(web_ui._detect_python_installer()["mode"], "pip")
+            self.assertEqual(local_models.detect_python_installer()["mode"], "pip")
 
     def test_unavailable_installer_returns_manual_command(self) -> None:
         self.pip.return_value = None
-        self.assertEqual(web_ui._detect_python_installer(), {
+        self.assertEqual(local_models.detect_python_installer(), {
             "mode": "unavailable", "can_install_python_extras": False, "cmd_prefix": None,
         })
         result = self.controller.start_install("browser")
@@ -122,6 +122,29 @@ class InstallerTests(unittest.TestCase):
 
 
 class ModelTaskTests(unittest.TestCase):
+    def test_background_setup_uses_selected_model_only_on_request(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(local_models, "setup_local_asr") as setup,
+            patch.object(local_models, "download") as download,
+            patch.object(web_ui.threading, "Thread") as thread,
+        ):
+            controller = _UiController(load_config(tmp), "test-token")
+            tiers = {tier["model"]: tier["id"] for tier in local_models.TIERS}
+            self.assertEqual(tiers, {
+                "sensevoice": "fast", "parakeet-v3": "en_pro", "whisper-turbo": "multi",
+                "firered-asr": "zh_pro",
+            })
+            for model in tiers:
+                with self.subTest(model=model):
+                    setup.reset_mock()
+                    self.assertTrue(controller.start_model_download(model, setup=True)["started"])
+                    setup.assert_not_called()
+                    thread.call_args.kwargs["target"]()
+                    self.assertEqual(setup.call_args.args[1:], (model,))
+                    self.assertTrue(controller.model_task_state()["ok"])
+            download.assert_not_called()
+
     def test_background_download_keeps_the_error_and_remedy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             controller = _UiController(load_config(tmp), "test-token")
@@ -139,6 +162,17 @@ class ModelTaskTests(unittest.TestCase):
 
 
 class UiSettingsTests(unittest.TestCase):
+    def test_local_first_panel_order_and_single_optional_cloud_card(self) -> None:
+        html = web_ui._render_html(token="test-token", default_lang="zh")
+        self.assertLess(html.index('id="environment"'), html.index('id="models"'))
+        self.assertLess(html.index('id="models"'), html.index('id="cloud"'))
+        self.assertEqual(html.count('t("cloudTitle")'), 1)
+        self.assertIn("云端服务（可选）", html)
+        self.assertIn("可查看服务商提供的免费额度", html)
+        self.assertIn("repeat(4, minmax(0, 1fr))", html)
+        self.assertIn("repeat(2, minmax(0, 1fr))", html)
+        self.assertNotIn("RapidOCR", html)
+
     def test_patch_clamps_and_preserves_unknown_dsh_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(Path(tmp))
@@ -202,7 +236,7 @@ class WebUiServerTests(unittest.TestCase):
             self.assertEqual(r_bad_origin.status_code, 403)
 
             # 3. Valid GET /api/state
-            with patch.object(web_ui, "_is_ephemeral_uvx", return_value=True):
+            with patch.object(local_models, "_is_ephemeral_uvx", return_value=True):
                 r_state = requests.get(handle.base_url + "/api/state", headers=headers, timeout=5)
             self.assertEqual(r_state.status_code, 200)
             state = r_state.json()
@@ -214,6 +248,7 @@ class WebUiServerTests(unittest.TestCase):
                 "can_install_python_extras": False,
                 "commands": {
                     "asr": 'uv tool install "video2agent[asr]"',
+                    "fast-asr": 'uv tool install "video2agent[fast-asr]"',
                     "ocr": 'uv tool install "video2agent[ocr]"',
                     "browser": 'uv tool install "video2agent[browser]"',
                 },
@@ -280,6 +315,22 @@ class WebUiServerTests(unittest.TestCase):
             r_html = requests.get(handle.url, timeout=5)
             self.assertEqual(r_html.status_code, 200)
             self.assertIn("https://github.com/Harm0ny-AI/Video2Agent", r_html.text)
+            for label in ("Fast Default", "English & EU Pro", "99-Language Turbo", "ZH / ZH-EN Pro"):
+                self.assertIn(label, r_html.text)
+            self.assertIn("asr.selected === tier.model || models.tier === tier.id", r_html.text)
+            with patch.object(_UiController, "start_model_download", return_value={"ok": True}) as start:
+                response = requests.post(
+                    handle.base_url + "/api/models/setup",
+                    json={"model": "firered-asr"}, timeout=5,
+                )
+                self.assertEqual(response.status_code, 403)
+                start.assert_not_called()
+                response = requests.post(
+                    handle.base_url + "/api/models/setup", headers=headers,
+                    json={"model": "firered-asr"}, timeout=5,
+                )
+                self.assertEqual(response.status_code, 200)
+                start.assert_called_once_with("firered-asr", setup=True)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ runs differ in how much effort the agent was allowed to spend.
 | Upgrades, no budget | real CLI, agent records its own effort | **78/90 = 86.7%** (95% CI 79.7–93.7) | 993 | 801 | 1 |
 | Final (`ocr-window` shipped) | real CLI, no budget, new tools available | **79/90 = 87.8%** (95% CI 81.0–94.6) | 537 | 241 | 0 |
 | Cloud ASR + guided OCR | Qwen3-ASR (26) + XingChen (4), DeepSeek-OCR grounding → crop → cloud OCR | **76/90 = 84.4%** (95% CI 75.6–90.5) | 550 | 276 | 5 |
+| Lightweight local default (`0.5.0`) | SenseVoice (~230 MB) + built-in Windows OCR (no RapidOCR/Whisper/cloud), real CLI blind run | **78/90 = 86.7%** (95% CI 79.6–93.7) | 492 | 285 | 0 |
+
+The `0.5.0` lightweight local default run tests the new low-footprint stack (SenseVoice for uncaptioned speech plus built-in Windows on-screen text reading, with no RapidOCR, Whisper, or cloud APIs) across the same 90-question blind subset. It reached **78/90 (86.7%)** with 0 guesses and 492 CLI calls (fewer calls than the earlier 79/90 full-local run), including **29/33 (87.9%)** on ASR-dependent questions (vs. 28/33 with the previous local speech engine), **21/21 (100%)** on short videos, **22/27 (81.5%)** on medium videos, **35/42 (83.3%)** on long videos, and **4/5 (80%)** on OCR questions (built-in OS OCR missed one tiny lockscreen clock where high-accuracy local OCR succeeded). All differences between 78/90 and 79/90 remain well within the ±8–9 percentage-point 95% confidence interval.
 
 The cloud run is a separate configuration: 30 videos were re-ingested with cloud ASR and on-screen
 text used the grounding-guided cloud OCR path. Six questions improved over the earlier cloud run and

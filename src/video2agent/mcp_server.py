@@ -53,7 +53,9 @@ _SERVER_INSTRUCTIONS = (
     "(3) video_digest (3x3 contact sheet + transcript/OCR outline) or video_read for longer speech clips; "
     "(4) video_search (2-8 query variants across transcripts + OCR); "
     "(5) video_evidence / video_frames (sheet=true for ranges) only when visual inspection is needed; cite exact HH:MM:SS timecodes. "
-    "Use the open-settings prompt or call video_settings(action='open_ui') after the user asks or agrees to open Settings."
+    "Local speech models: sensevoice (default), parakeet-v3, whisper-turbo, firered-asr, or a custom model. "
+    "Follow setup_hint when speech recognition is missing. Only install local speech recognition or open Settings "
+    "after the user explicitly agrees. Use the open-settings prompt for Settings."
 )
 _SETTINGS_SECTIONS = ("environment", "cloud", "models", "accounts", "preferences")
 
@@ -89,7 +91,14 @@ def _tool_ok(payload: Any, images: list[dict[str, Any]] | None = None) -> dict[s
 
 _CLOUD_SETTINGS = "open Settings (video_settings(action='open_ui', section='cloud'))"
 _ACCOUNT_SETTINGS = "open Settings (video_settings(action='open_ui', section='accounts'))"
-_SPEECH_SETUP = f"{_CLOUD_SETTINGS} to configure cloud or local speech recognition"
+_SPEECH_SETUP = (
+    "Answer first using the information already available. End your reply with one brief question offering two choices. "
+    "Local fast speech recognition uses SenseVoice by default (~229 MB), needs no API key, and runs privately on-device. "
+    "If the user chooses it, call video_settings(action='setup_local_asr', model='sensevoice') directly to install and "
+    "download it, or pass the model they explicitly choose. Cloud speech recognition needs no local model download. "
+    f"If the user chooses it, {_CLOUD_SETTINGS}. "
+    "Never install local speech recognition or open Settings without asking first and receiving the user's agreement."
+)
 _OCR_SETUP = f"{_CLOUD_SETTINGS} to enable cloud or local OCR for searchable on-screen text"
 _BILIBILI_SETUP = (
     f"{_ACCOUNT_SETTINGS} to sign in to Bilibili for account information, favorites, history, and official CC/AI subtitles"
@@ -110,7 +119,7 @@ def _setup_follow_up(offer: str, *, evidence: str = "the information already ava
 
 def _setup_hint_for_error_code(code: str) -> str | None:
     if code in {"E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "E_MODEL_MISSING"}:
-        return _setup_follow_up(_SPEECH_SETUP)
+        return _SPEECH_SETUP
     if code in {"E_OCR_UNAVAILABLE", "E_OCR_MODEL"}:
         return _setup_follow_up(_OCR_SETUP)
     if code in {
@@ -132,7 +141,7 @@ def _warning_codes(payload: dict[str, Any]) -> set[str]:
 
 
 def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None:
-    if not isinstance(ov, dict):
+    if not isinstance(ov, dict) or ov.get("media_state") == "deferred":
         return None
     codes = _warning_codes(ov)
     metrics = ov.get("metrics")
@@ -143,8 +152,14 @@ def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None
     counts = ov.get("counts")
     # Pipeline overviews report the transcript count as "segments".
     segments = counts.get("transcript_segments", counts.get("segments")) if isinstance(counts, dict) else None
+    capabilities = ov.get("capabilities")
+    transcript_ready = capabilities.get("transcript") if isinstance(capabilities, dict) else None
+    if transcript_ready is True or ov.get("transcript_preview"):
+        return None
+    if transcript_ready is not False and isinstance(segments, int) and segments > 0:
+        return None
     missing_speech = codes & {"NO_TRANSCRIPT", "E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "ASR_FAILED", "ASR_SKIPPED"}
-    if not missing_speech and (segments != 0 or ov.get("media_state") == "deferred"):
+    if not missing_speech and segments != 0:
         return None
 
     offer = _SPEECH_SETUP
@@ -155,13 +170,13 @@ def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None
 
         try:
             if not bili_auth.login_status(cfg).get("logged_in"):
-                offer = (
-                    f"{_ACCOUNT_SETTINGS} to sign in to Bilibili for official subtitles "
-                    "or configure cloud or local speech recognition"
+                offer += (
+                    f" If the user asks about official Bilibili subtitles, offer to {_ACCOUNT_SETTINGS} "
+                    "to sign in, with the same consent requirement."
                 )
         except Exception:
             pass
-    return _setup_follow_up(offer, evidence="the visual frames and any other available evidence")
+    return offer
 
 
 def _maybe_attach_ocr_setup_hint(cfg: Config, payload: dict[str, Any]) -> None:
@@ -570,6 +585,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "video_perceive",
             "description": (
                 "Number-only motion, scene-cut, loop, and capture-quality analysis (no images). "
+                "Returns normalized crops usable with video_frames. Zoom in with roi or compare two recordings. "
                 "Videos longer than 10 minutes require a start/end window."
             ),
             "inputSchema": {
@@ -581,6 +597,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "brief": {"type": "boolean", "default": False},
                     "fps": {"type": "integer", "minimum": 1, "maximum": 30},
                     "max_frames": {"type": "integer", "minimum": 10, "maximum": 20000},
+                    "roi": {"type": "string", "description": "Normalized x,y,w,h crop to analyze at higher detail."},
+                    "compare_video_id": {"type": "string", "description": "Second video for before/after comparison."},
                 },
                 "required": ["video_id"],
                 "additionalProperties": False,
@@ -592,13 +610,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Search videos across YouTube, Bilibili (B站), or Douyin (抖音), or pass 'url' to preview title/duration/uploader without downloading. "
                 "Default platform='auto' routes English/non-Chinese queries to YouTube (with fast fallback to Bilibili if unreachable) and Chinese queries to Bilibili; "
-                "set platform='youtube'|'bilibili'|'douyin'|'youtube_bilibili'|'all' when a specific platform is requested."
+                "set platform='youtube'|'bilibili'|'douyin'|'youtube_bilibili'|'all' when a specific platform is requested. "
+                "URL previews include chapters and Bilibili parts when available. YouTube playlist URLs list entries."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "url": {"type": "string"},
+                    "community": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "For URL previews, include pinned/top comments and a Bilibili danmaku summary.",
+                    },
+                    "playlist": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "For YouTube video URLs, list entries from the attached playlist.",
+                    },
                     "platform": {
                         "type": "string",
                         "enum": ["auto", "youtube", "bilibili", "douyin", "youtube_bilibili", "all"],
@@ -669,21 +698,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_settings",
             "description": (
-                "Inspect or update non-secret Video2Agent settings (cloud ASR/OCR switches, local Whisper model, "
+                "Inspect or update non-secret Video2Agent settings (cloud ASR/OCR switches, local speech model, "
                 "Douyin search toggle, cache policy), download/uninstall local models, clean expired media cache, "
-                "or launch the built-in local Settings Web UI (action='open_ui') so the user can configure API keys safely outside chat."
+                "or launch Settings (action='open_ui') after the user agrees. "
+                "setup_local_asr installs the local speech runtime if needed and downloads the selected model "
+                "in one step (fresh default: sensevoice, ~229 MB). Call ONLY after the user explicitly chooses local installation."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get", "set", "open_ui", "download_model", "uninstall_model", "clean_cache"],
+                        "enum": ["get", "set", "open_ui", "setup_local_asr", "download_model", "uninstall_model", "clean_cache"],
                         "default": "get",
                     },
                     "cloud_asr": {"type": "boolean"},
                     "cloud_ocr": {"type": "boolean"},
-                    "asr_model": {"type": "string", "description": "Local Whisper model name (base, small, medium, large-v3, or HuggingFace ID)."},
+                    "asr_model": {"type": "string", "description": "Local speech model for set, download_model, or uninstall_model: sensevoice, parakeet-v3, whisper-turbo, firered-asr, or a custom Whisper model."},
+                    "model": {"type": "string", "description": "For setup_local_asr: sensevoice (~229 MB), parakeet-v3, whisper-turbo, firered-asr, or a custom Whisper model. Omit to use the saved model (sensevoice on a fresh install)."},
                     "search_platform": {"type": "string", "enum": ["auto", "youtube", "bilibili", "youtube_bilibili"], "description": "Default search platform when platform='auto'."},
                     "douyin_search": {"type": "boolean"},
                     "cache_expire": {"type": "boolean"},
@@ -1462,7 +1494,11 @@ class McpServer:
         brief = _bool_arg(args, "brief", False)
         fps = _int_arg(args, "fps", 12, low=1, high=30) if args.get("fps") is not None else None
         max_frames = _int_arg(args, "max_frames", MAX_FRAMES, low=10, high=MAX_FRAMES)
-        data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames, brief=brief)
+        roi = _require_str(args, "roi") if args.get("roi") is not None else None
+        compare_id = (cli.resolve_video_ref(cfg, _require_str(args, "compare_video_id"))
+                      if args.get("compare_video_id") is not None else None)
+        data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames,
+                        brief=brief, roi=roi, compare_video_id=compare_id)
         return _tool_ok(_redact_payload(data))
 
     def _tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1472,7 +1508,11 @@ class McpServer:
         cfg = self._load_cfg()
         url = args.get("url")
         if url:
-            data = cli.resolve_info(cfg, _require_str(args, "url"))
+            data = cli.resolve_info(
+                cfg, _require_str(args, "url"),
+                community=_bool_arg(args, "community"),
+                playlist=_bool_arg(args, "playlist"),
+            )
             return _tool_ok(_redact_payload(data))
 
         query = _require_str(args, "query")
@@ -1754,13 +1794,17 @@ class McpServer:
             cfg = self._load_cfg()
             return _tool_ok(_redact_payload(self._settings_snapshot(cfg)))
 
+        if action == "setup_local_asr":
+            res = local_models.setup_local_asr(cfg, model=str(args.get("model") or "").strip())
+            return _tool_ok(_redact_payload(res))
+
         if action == "download_model":
-            model = str(args.get("asr_model") or cfg.get("asr_model") or "small").strip()
+            model = str(args.get("asr_model") or cfg.get("asr_model") or "").strip()
             res = local_models.download(cfg, model)
             return _tool_ok(_redact_payload(res))
 
         if action == "uninstall_model":
-            model = str(args.get("asr_model") or cfg.get("asr_model") or "small").strip()
+            model = str(args.get("asr_model") or cfg.get("asr_model") or "").strip()
             res = local_models.uninstall(cfg, model)
             return _tool_ok(_redact_payload(res))
 

@@ -109,7 +109,7 @@ video2agent setup --target all        # or claude / codex / antigravity / dsh
 ```
 
 #### 2. Built-in bilingual Settings UI (no API keys in chat logs)
-Configure optional cloud speech/OCR providers, download local Whisper models, check FFmpeg, change default search routing, or sign in to Bilibili/Douyin in a local web page:
+Choose a local speech tier, configure optional cloud speech/OCR providers, check FFmpeg, change default search routing, or sign in to Bilibili/Douyin in a local web page:
 
 ```bash
 video2agent ui
@@ -117,12 +117,12 @@ video2agent ui
 
 In a connected MCP client, you can also run the `open-settings` prompt or ask **"Open Video2Agent settings."**
 
-#### 3. Offline speech recognition, offline OCR, cloud providers &amp; logins (all optional)
+#### 3. Built-in on-screen text, fast offline speech, cloud providers &amp; logins (all optional)
 - **Subtitles first:** When a linked video has usable captions, MCP reads them immediately and defers downloading the video until frames or visual evidence are requested.
-- **Offline speech recognition:** `pip install "video2agent[asr]"` (or enable in `video2agent ui`), then download a speech model in Settings (`small` is ~464 MB).
-- **Offline on-screen text (OCR):** `pip install "video2agent[ocr]"` (or enable in `video2agent ui`).
+- **On-screen text reading:** Works out of the box on Windows and macOS using built-in system text recognition; optional high-accuracy local recognition (`pip install "video2agent[ocr]"`) or cloud recognition can be enabled anytime.
+- **Fast offline speech recognition:** One-step setup via `video2agent models setup` or `video2agent ui` with 4 clear tiers — **SenseVoice (~230 MB, default)**, **Parakeet v3 (~640 MB)**, **Whisper Turbo (~1.0 GB)**, and **FireRedASR (~1.7 GB)**.
 - **Cloud recognition (optional):** Connect any OpenAI-compatible speech or OCR provider in `video2agent ui` (SiliconFlow preset included). Keys stay in your OS credential store, never in chat logs.
-- **Account logins (optional):** YouTube and local files require **no login**. Optional Bilibili QR login unlocks additional subtitles and read-only favorites/history; optional Douyin login (`pip install "video2agent[browser]"`) reads your profile, works, favorites, and likes.
+- **Account logins (optional):** YouTube and local files require **no login**. Optional Bilibili QR login unlocks additional subtitles and read-only favorites/history; optional Douyin login (`pip install "video2agent[browser]"`) persists across sessions and reads your profile, works, favorites, and likes.
 
 </details>
 
@@ -153,15 +153,15 @@ We publish real measured numbers along with their scope and caveats — never ch
 | **Context token reduction** | **~99% fewer tokens** | Searching transcripts/OCR first and attaching only 1–6 requested source frames vs. feeding sampled frames of a full video directly to a vision model. |
 | **Captioned video startup** | **Seconds** | Default MCP mode reads usable captions immediately and defers video download until visual evidence is actually requested. |
 | **Long-video full indexing** | **61.2 s** for a 67-min lecture | Measured on CPU with AI captions, 1,976 transcript segments, 114 deduped frames, avg memory ~243 MB ([LONG-VIDEO-BENCH.md](docs/LONG-VIDEO-BENCH.md)). Uncaptioned long videos take longer when full speech recognition runs. |
-| **Video-MME internal eval** | **87.8% (79/90)**, 0 guesses | Measured on a **90-question subset** (30 short/medium/long videos; 95% CI: 81.0%–94.6%), **not** the 2,700-question full leaderboard ([BENCH-VIDEOMME.md](docs/BENCH-VIDEOMME.md)). |
+| **Video-MME internal eval** | **87.8% (79/90)** full local · **86.7% (78/90)** lightweight default, 0 guesses | Measured on a **90-question subset** (30 short/medium/long videos; 95% CI ~±7–9 pp), **not** the 2,700-question full leaderboard ([BENCH-VIDEOMME.md](docs/BENCH-VIDEOMME.md)). |
 
 ---
 
 <h2 id="what-it-does">What It Does</h2>
 
 ### 1. Works across YouTube, Bilibili, Douyin, and local files
-- **YouTube (`youtube.com`, `youtu.be`, Shorts, Live):** works out of the box with no login required; picks a single clean caption track to avoid rate limits and strips rolling auto-caption duplicates before indexing. Search directly with `video_discover(platform="youtube")`.
-- **Bilibili &amp; Douyin:** metadata preview, cross-platform search, full indexing, and optional account sign-in to search and organize saved favorites, likes, history, and creator lists.
+- **YouTube (`youtube.com`, `youtu.be`, Shorts, Live, playlists):** works out of the box with no login required; picks a single clean caption track to avoid rate limits, strips rolling auto-caption duplicates, and previews chapters, playlists, and top comments before downloading.
+- **Bilibili &amp; Douyin:** zero-download preview of chapters, multi-part episodes, collections, optional top comments and danmaku highlights, plus cross-platform search, full indexing, and optional account sign-in (with persistent Douyin sessions) to search saved favorites, likes, history, and creator lists.
 - **Local videos &amp; screen recordings (`.mp4`, `.mkv`, `.webm`, `.mov`):** indexed directly from disk without copying media files; sidecar `.srt`/`.vtt` subtitles supported.
 - **Smart search routing (`auto`):** English queries search YouTube (with a quick fallback to Bilibili if unreachable); Chinese queries search Bilibili. Change anytime in `video2agent ui`.
 
@@ -170,7 +170,7 @@ We publish real measured numbers along with their scope and caveats — never ch
 
 ### 3. Batch comparison &amp; UI motion analysis
 - **Compare 1–10 videos side-by-side:** surface consensus, contradictions, and unique points across tutorials, reviews, or interviews.
-- **UI &amp; motion recordings (`video_perceive`):** measure shot cuts, motion peaks, and looping cadence numerically before pulling a single frame.
+- **UI &amp; motion recordings (`video_perceive`):** measure shot cuts, motion peaks, small-region indicators (`--roi`), before/after changes (`--compare`), and looping cadence numerically before pulling a single frame.
 
 ### 4. Honest about gaps
 Every citation binds to the exact frame returned (`HH:MM:SS`). Unread on-screen text stays explicitly marked unknown rather than guessing, out-of-range timestamps return clear errors, and caption tracks that mismatch the audio fall back cleanly to speech recognition.

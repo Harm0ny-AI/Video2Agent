@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from .errors import OcrFailed
+from .os_ocr import os_ocr_available, os_ocr_image
 from .text import normalize_text, tokens_for_search
 
 
@@ -27,6 +28,8 @@ def _sigmoid(x: float) -> float:
 _OCR_TRIED = False
 _OCR_AVAILABLE = False
 _OCR_TRIED_AT = 0.0
+_OCR_PROBE_KEY: tuple[Any, bool] | None = None
+_OCR_KIND = ""
 # A failed import is retried after this long: a user who installs the OCR package
 # (or fixes a broken environment) must not need to restart the process.
 _OCR_RETRY_SECONDS = 30.0
@@ -45,11 +48,7 @@ def _is_ocr_noise(text: str) -> bool:
 
 
 def ocr_engine():
-    """Return (kind, RapidOCR class) for the installed OCR engine.
-
-    Two engines are supported: "rapidocr" (3.x, pure-Python wheel, so it installs
-    on Python 3.13 too) and the legacy "rapidocr-onnxruntime" (only <=3.12).
-    """
+    """Return the first available OCR backend and its callable."""
     try:
         from rapidocr import RapidOCR  # type: ignore  # noqa: F401
         return "rapidocr", RapidOCR
@@ -58,21 +57,26 @@ def ocr_engine():
             from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
             return "legacy", RapidOCR
         except Exception:
-            return "", None
+            pass
+    if os_ocr_available():
+        return "os_ocr", os_ocr_image
+    return "", None
 
 
 def ocr_available() -> bool:
-    global _OCR_TRIED, _OCR_AVAILABLE, _OCR_TRIED_AT
-    now = time.monotonic()
-    if _OCR_TRIED and (_OCR_AVAILABLE or now - _OCR_TRIED_AT < _OCR_RETRY_SECONDS):
-        return _OCR_AVAILABLE
+    global _OCR_TRIED, _OCR_AVAILABLE, _OCR_TRIED_AT, _OCR_PROBE_KEY, _OCR_KIND
     with _OCR_LOCK:
+        key = (ocr_engine, os.environ.get("VIDEO2AGENT_DISABLE_OS_OCR") == "1")
+        if _OCR_PROBE_KEY is not None and _OCR_PROBE_KEY != key:
+            _OCR_TRIED = False
         now = time.monotonic()
-        if _OCR_TRIED and (_OCR_AVAILABLE or now - _OCR_TRIED_AT < _OCR_RETRY_SECONDS):
+        if _OCR_TRIED and ((_OCR_AVAILABLE and _OCR_KIND != "os_ocr") or now - _OCR_TRIED_AT < _OCR_RETRY_SECONDS):
             return _OCR_AVAILABLE
         _OCR_TRIED = True
         _OCR_TRIED_AT = now
-        _OCR_AVAILABLE = ocr_engine()[0] != ""
+        _OCR_PROBE_KEY = key
+        _OCR_KIND = ocr_engine()[0]
+        _OCR_AVAILABLE = bool(_OCR_KIND)
     return _OCR_AVAILABLE
 
 
@@ -90,7 +94,7 @@ def _engine_key(config_path: str | None) -> str:
         return f"{path}::missing"
 
 
-def _engine_for_thread(config_path: str | None = None):
+def _engine_for_thread(config_path: str | None = None, *, backend=None):
     # RapidOCR mutates detector postprocess state; one engine per worker thread
     # avoids silent empty results under concurrent OCR. Cache per config path so
     # the built-in and a user-supplied local model do not overwrite each other.
@@ -98,10 +102,12 @@ def _engine_for_thread(config_path: str | None = None):
     if engines is None:
         engines = {}
         _OCR_LOCAL.engines = engines
-    kind, cls = ocr_engine()
+    kind, cls = ocr_engine() if backend is None else backend
+    if config_path is not None and (cls is None or kind == "os_ocr"):
+        raise OcrFailed("自定义文字识别需要 RapidOCR。")
     if cls is None:
         raise OcrFailed("未安装本地 OCR")
-    key = f"{kind}::{_engine_key(config_path)}"
+    key = (cls, f"{kind}::{_engine_key(config_path)}")
     engine = engines.get(key)
     if engine is None:
         try:
@@ -163,10 +169,12 @@ def ocr_image(path: str | Path, config_path: str | None = None) -> list[dict[str
     """
     if not ocr_available():
         raise OcrFailed("未安装本地 OCR")
-    kind, _ = ("", None)
     try:
-        kind, _cls = ocr_engine()
-        engine = _engine_for_thread(config_path)
+        backend = ocr_engine()
+        kind, read = backend
+        if kind == "os_ocr" and config_path is None:
+            return read(path)
+        engine = _engine_for_thread(config_path, backend=backend)
         with Image.open(path) as im:
             im = im.convert("RGB")
             im.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
@@ -176,6 +184,8 @@ def ocr_image(path: str | Path, config_path: str | None = None) -> list[dict[str
         # rapidocr 3.x returns one output object; the legacy engine returns a
         # (items, elapse) tuple. Normalize before filtering.
         result = _ocr_items(raw[0] if kind == "legacy" and isinstance(raw, tuple) else raw, kind)
+    except OcrFailed:
+        raise
     except Exception as exc:  # noqa: BLE001 - the reason matters, not the type
         raise OcrFailed(f"{type(exc).__name__}: {exc}") from exc
     if not result:

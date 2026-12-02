@@ -2387,8 +2387,8 @@ window.__ModuleLoader__.load({
       const [cloudDraft, setCloudDraft] = React.useState(() => CLOUD_DRAFT_CACHE || { provider: 'siliconflow', base_url: 'https://api.siliconflow.cn/v1', asr_model: '', ocr_model: '', asr_enabled: true })
       const [cloudKey, setCloudKey] = React.useState('')
       const [cloudBusy, setCloudBusy] = React.useState('')
-      const [models, setModels] = React.useState(() => MODELS_CACHE || { state: 'loading', asr: { selected: 'small', cached: false }, tiers: [], tier: 'mid' })
-      const [modelChoice, setModelChoice] = React.useState(() => (MODELS_CACHE && MODELS_CACHE.tier) || 'small')
+      const [models, setModels] = React.useState(() => MODELS_CACHE || { state: 'loading', asr: { selected: 'sensevoice', cached: false }, tiers: [], tier: 'fast' })
+      const [modelChoice, setModelChoice] = React.useState(() => MODELS_CACHE?.tier || 'fast')
       const [modelCustom, setModelCustom] = React.useState(() => (MODELS_CACHE && MODELS_CACHE.custom && MODELS_CACHE.asr && MODELS_CACHE.asr.selected) || '')
       const [modelBusy, setModelBusy] = React.useState(false)
       const [ocrCustomMode, setOcrCustomMode] = React.useState(() => !!(MODELS_CACHE && MODELS_CACHE.ocr && MODELS_CACHE.ocr.selected === 'custom'))
@@ -2427,7 +2427,7 @@ window.__ModuleLoader__.load({
           .then((d) => {
             if (!alive) return
             setModels({ ...d, state: 'ready' })
-            const selected = (d.asr && d.asr.selected) || 'small'
+            const selected = d.asr?.selected || 'sensevoice'
             setModelChoice(d.tier || 'custom')
             setModelCustom(d.custom ? selected : '')
             setOcrCustomMode(!!(d.ocr && d.ocr.selected === 'custom'))
@@ -2448,16 +2448,13 @@ window.__ModuleLoader__.load({
           const response = await fetch('/api/video2agent/models', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'enable-asr' }),
+            body: JSON.stringify({ action: 'setup-local-asr', model: localAsr.selected }),
           })
           const data = await response.json()
           if (!response.ok || !data.ok) {
             throw new Error([data.error?.message, data.error?.remedy].filter(Boolean).join(' ') || '无法启用本地识别。')
           }
-          const refreshed = await fetch('/api/video2agent/models')
-          const status = await refreshed.json()
-          if (!refreshed.ok || !status.ok) throw new Error('无法读取识别状态，请刷新后重试。')
-          setModels({ ...status, state: 'ready', error: '' })
+          setModels({ ...data, state: 'ready', error: '' })
         } catch (error) {
           setModels((m) => ({ ...m, error: error.message }))
         } finally {
@@ -2465,13 +2462,13 @@ window.__ModuleLoader__.load({
         }
       }
       const downloadModel = async () => {
-        if (!modelValue) { setModels((m) => ({ ...m, error: '填写模型 ID 或本地路径' })); return }
+        if (!localAsr.selected) return
         setModelBusy(true)
         try {
           const response = await fetch('/api/video2agent/models', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'download', model: modelValue }),
+            body: JSON.stringify({ action: 'download', model: localAsr.selected }),
           })
           const data = await response.json().catch(() => null)
           if (!data || data.ok === false) throw new Error((data && data.error && data.error.message) || '下载失败')
@@ -2516,7 +2513,7 @@ window.__ModuleLoader__.load({
       const uninstallModel = async () => {
         const selected = (models.asr && models.asr.selected) || ''
         if (!selected) return
-        if (typeof window !== 'undefined' && !window.confirm('卸载本机 ASR 模型 ' + selected + '？')) return
+        if (typeof window !== 'undefined' && !window.confirm('卸载本地语音模型 ' + selected + '？')) return
         setModelBusy(true)
         try {
           const response = await fetch('/api/video2agent/models', {
@@ -2919,11 +2916,11 @@ window.__ModuleLoader__.load({
       // The same Key-store error came from both the status read and a failed save;
       // render it once instead of stacking two identical red lines.
       const keyErrorMessage = cloud.key_error && cloud.key_error.message ? String(cloud.key_error.message) : ''
-      // Local OCR is a separate Python extra; on a machine that cannot install it
-      // (e.g. Python 3.13 has no rapidocr wheel) the page must say so instead of
-      // offering a dead "内置" dropdown that looks installed.
       const ocrLocal = models.ocr || {}
       const ocrLocalAvailable = models.state === 'ready' && !!ocrLocal.available
+      const ocrBuiltinLabel = ocrLocalAvailable
+        ? (ocrLocal.zero_install ? '系统内置' : '本地高精度（内置）')
+        : '需要先安装本地画面识字'
 
       return h('div', { 'data-vp-settings': '', 'data-loading': (cloud.state === 'loading' || models.state === 'loading') ? '1' : undefined },
         h('h1', { 'data-vp-settings-title': '' }, 'Video2Agent'),
@@ -3057,7 +3054,7 @@ window.__ModuleLoader__.load({
                 modelChoice === 'custom' ? h('div', null,
                   h('div', { 'data-vp-bili-actions': '', style: { marginTop: '6px', flexWrap: 'wrap' } },
                     h('input', {
-                      type: 'text', value: modelCustom, placeholder: 'HuggingFace 模型 ID（自动下载）或本地路径',
+                      type: 'text', value: modelCustom, placeholder: '模型名称或本地路径',
                       spellCheck: 'false',
                       style: { flex: '1', minWidth: '220px', padding: '7px 9px', borderRadius: '9px' },
                       onChange: (e) => setModelCustom(e.target.value),
@@ -3078,7 +3075,7 @@ window.__ModuleLoader__.load({
                             : (asrUsable ? ' · 可用' : ' · 已启用，需下载模型'))
                         : '当前：读取中…'),
                   h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || asrUsable, onClick: asrDisabled ? enableAsr : downloadModel },
-                    asrDisabled ? (modelBusy ? '正在启用…' : '启用本地识别') : (modelBusy ? '下载中…' : asrUsable ? '已下载' : '下载并加载')),
+                    asrDisabled ? (modelBusy ? '正在准备…' : '启用本地识别并下载模型') : (modelBusy ? '下载中…' : asrUsable ? '已下载' : '下载并加载')),
                   h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || !(models.asr && models.asr.cached) || !!models.custom, onClick: uninstallModel }, '卸载')
                 )
               ),
@@ -3146,7 +3143,7 @@ window.__ModuleLoader__.load({
                     if (!custom) selectOcrModel('')
                   },
                 },
-                  h('option', { value: 'builtin' }, 'RapidOCR · ' + (ocrLocal.model || 'PP-OCR') + '（' + (ocrLocalAvailable ? '内置' : '需要先安装本地 OCR') + '）'),
+                  h('option', { value: 'builtin' }, ocrBuiltinLabel),
                   h('option', { value: 'custom' }, '高级：自定义模型 ID / 本地路径')
                 ),
                 ocrCustomMode ? h('div', null,
@@ -3159,7 +3156,7 @@ window.__ModuleLoader__.load({
                     }),
                     h('button', { 'data-vp-bili-btn': '', disabled: modelBusy || !ocrConfig.trim(), onClick: () => selectOcrModel(ocrConfig) }, modelBusy ? '下载中…' : '下载并使用')
                   ),
-                  h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '填 HuggingFace 模型 ID 会自动下载；例如 SWHL/RapidOCR')
+                  h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '填写模型 ID 后可下载并使用。')
                 ) : null,
                 h('div', { 'data-vp-bili-hint': '', 'data-vp-visual-index': '', style: { marginTop: '4px' } },
                   '默认按需识别，可手动建立画面索引。')

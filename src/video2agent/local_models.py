@@ -1,62 +1,72 @@
 """Local ASR model management.
 
-Four hardware tiers are recommendations, not a whitelist: any faster-whisper
+Hardware tiers are recommendations, not a whitelist: any faster-whisper
 model ID or local CTranslate2 directory can still be selected under Advanced.
 Downloads are explicit user actions.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import logging
 import os
 import shutil
+import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
-from .config import Config, save_config
+from . import __version__, fast_asr
+from .config import Config, default_home, save_config
+from .os_ocr import os_ocr_info
 from .text import whisper_cache_dir, whisper_cache_state
-from .util import Video2AgentError
+from .util import Video2AgentError, no_window_kwargs
 from .visual import ocr_engine
 
-# Conservative, multilingual choices. Speed still depends on actual cores,
-# memory and GPU; the CPU names are examples, not hard requirements.
+_LOG = logging.getLogger(__name__)
+_ASR_EXTRAS = {"fast-asr", "asr"}
+
 TIERS = [
     {
-        "id": "low",
-        "label": "入门",
-        "model": "base",
-        "size": "约 145MB",
-        "cpu": "Intel i3-8100 / i5-8250U，AMD Ryzen 3 2200G / 3200G · 4 核 8GB",
-        "cpu_short": "4 核 8GB",
-        "note": "老办公本/迷你主机；速度优先，适合口播和简单课程，术语准确率一般。",
+        "id": "fast",
+        "label": "极速推荐",
+        "model": "sensevoice",
+        "size": "约 229MB",
+        "engine": "sherpa-onnx",
+        "cpu": "任意 4 核 CPU",
+        "cpu_short": "任意 4 核 CPU",
+        "note": "默认推荐：中/英/日/韩/粤 5 语合一，纯 CPU 极速转写。",
     },
     {
-        "id": "mid",
-        "label": "中端",
-        "model": "small",
-        "size": "约 464MB",
-        "cpu": "Intel i5-12400 / i5-1135G7，AMD Ryzen 5 5600 / 5600U · 6–8 核 16GB",
-        "cpu_short": "6–8 核 16GB",
-        "note": "主流轻薄本/台式机；默认推荐，中文准确率和速度比较平衡。",
+        "id": "en_pro",
+        "label": "英文/欧语专精",
+        "model": "parakeet-v3",
+        "size": "约 640MB",
+        "engine": "sherpa-onnx",
+        "cpu": "6 核 CPU / 8GB",
+        "cpu_short": "6 核 8GB",
+        "note": "英语及 25 种欧洲语言高精度与高吞吐，适合纯外语视频。",
     },
     {
-        "id": "high",
-        "label": "高端",
-        "model": "medium",
-        "size": "约 1.5GB",
-        "cpu": "Intel i7-13700 / i9-12900，AMD Ryzen 7 5800X3D / 7800X3D · 8 核 32GB 或 RTX 3060+",
-        "cpu_short": "8 核 / 独显",
-        "note": "长视频、课程、会议；有独显会明显更快，CPU 也能跑但更吃内存。",
+        "id": "multi",
+        "label": "99 语种全能",
+        "model": "whisper-turbo",
+        "size": "约 989MB",
+        "engine": "sherpa-onnx",
+        "cpu": "6–8 核 CPU / 8GB",
+        "cpu_short": "6–8 核 8GB",
+        "note": "覆盖 99 种语言与小语种的高速多语模型，兼顾准确率与速度。",
     },
     {
-        "id": "enterprise",
-        "label": "企业级",
-        "model": "large-v3",
-        "size": "约 3GB",
-        "cpu": "Intel Xeon W-2400，AMD Threadripper 7960X · 多 GPU / 64GB+",
-        "cpu_short": "多 GPU / 64GB+",
-        "note": "批量、多语种、高质量归档；建议 GPU，普通笔记本不建议默认选它。",
+        "id": "zh_pro",
+        "label": "中文/中英旗舰",
+        "model": "firered-asr",
+        "size": "约 1.66GB",
+        "engine": "sherpa-onnx",
+        "cpu": "8 核 CPU / 16GB",
+        "cpu_short": "8 核 16GB",
+        "note": "中文与中英混排（技术/编程词）高精度转写。",
     },
 ]
 
@@ -86,22 +96,74 @@ def asr_runtime_available() -> bool:
     return callable(WhisperModel)
 
 
-def asr_capability(model: str) -> dict[str, Any]:
+def asr_capability(model: str, home: str | Path | None = None) -> dict[str, Any]:
     """Report the runtime and weight-cache readiness independently."""
-    state = whisper_cache_state(model)
-    runtime = asr_runtime_available()
+    if fast_asr.is_fast_asr_model(model):
+        state = {"model": model, **fast_asr.fast_asr_cache_state(home or default_home(), model)}
+        runtime = fast_asr.fast_asr_runtime_available(model)
+    else:
+        state = whisper_cache_state(model)
+        runtime = asr_runtime_available()
     return {**state, "runtime_available": runtime, "usable": runtime and state["cached"]}
 
 
+def cached_asr_route(cfg: Config, *, whisper_only: bool = False) -> tuple[bool, str | None]:
+    """Return whether a runtime is available and the first ready local model."""
+    preferred = str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL)
+    preferred_fast = fast_asr.canonical_fast_asr_model(preferred)
+    whisper_runtime = None
+
+    def whisper_cached(model: str) -> bool:
+        try:
+            return bool(whisper_cache_state(model).get("cached"))
+        except OSError:
+            return False
+
+    if preferred_fast is None:
+        whisper_runtime = asr_runtime_available()
+        if whisper_runtime and whisper_cached(preferred):
+            return True, preferred
+
+    fast_runtime = False
+    if not whisper_only:
+        models = [name for name in fast_asr.FAST_ASR_SPECS if name != preferred_fast]
+        if preferred_fast is not None:
+            models.insert(0, preferred)
+        for model in models:
+            state = asr_capability(model, cfg.home)
+            if state["usable"]:
+                return True, model
+            fast_runtime |= state["runtime_available"]
+
+    if whisper_runtime is None:
+        whisper_runtime = asr_runtime_available()
+    if whisper_runtime:
+        for model in ("small", "base", "tiny", "large-v3"):
+            if model != preferred and whisper_cached(model):
+                return True, model
+    return whisper_runtime or fast_runtime, None
+
+
 def status(cfg: Config, model: str | None = None) -> dict[str, Any]:
-    selected = _clean_model(model or str(cfg.get("asr_model") or "small"))
-    state = asr_capability(selected)
-    tier = next((t for t in TIERS if t["model"] == selected), None)
+    selected = _clean_model(model or str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
+    state = asr_capability(selected, cfg.home)
+    fast = fast_asr.is_fast_asr_model(selected)
+    tier_model = fast_asr.canonical_fast_asr_model(selected) or selected
+    tier = next((t for t in TIERS if t["model"] == tier_model), None)
+    config_path = str(cfg.get("ocr_local_config") or "")
     engine_package, _ = ocr_engine()
+    system = os_ocr_info() if engine_package == "os_ocr" and not config_path else {}
+    zero_install = bool(system.get("available"))
+    if engine_package == "os_ocr":
+        engine_package = system.get("engine", "")
+    ocr_name = {"windows_ocr": "Windows OCR", "apple_vision": "Apple Vision"}.get(engine_package, "RapidOCR")
+    ocr_model = "System Built-in" if zero_install else ("PP-OCRv6" if engine_package == "rapidocr" else "PP-OCRv4")
+    distribution = "rapidocr-onnxruntime" if engine_package == "legacy" else engine_package
     return {
         "ok": True,
         "asr": {
             "selected": selected,
+            "extra": "fast-asr" if fast else "asr",
             "cached": bool(state.get("cached")),
             "runtime_available": state["runtime_available"],
             "usable": state["usable"],
@@ -113,15 +175,16 @@ def status(cfg: Config, model: str | None = None) -> dict[str, Any]:
         "custom": tier is None,
         "ocr": {
             "available": bool(engine_package),
-            "engine": "RapidOCR",
+            "engine": ocr_name,
             # rapidocr 3.x ships a pure-Python wheel (works on 3.13); the legacy
             # rapidocr-onnxruntime is kept as a fallback for existing installs.
             "engine_package": engine_package,
-            "version": _package_version("rapidocr-onnxruntime" if engine_package == "legacy" else engine_package),
-            "model": "PP-OCRv6" if engine_package == "rapidocr" else "PP-OCRv4",
-            "builtin": not bool(str(cfg.get("ocr_local_config") or "")),
-            "selected": "custom" if str(cfg.get("ocr_local_config") or "") else "builtin",
-            "config_path": str(cfg.get("ocr_local_config") or ""),
+            "version": "" if zero_install else _package_version(distribution),
+            "model": ocr_model,
+            "zero_install": zero_install,
+            "builtin": not bool(config_path),
+            "selected": "custom" if config_path else "builtin",
+            "config_path": config_path,
             "python": "%d.%d" % sys.version_info[:2],
             "extra_available": True,
         },
@@ -243,8 +306,104 @@ def select(cfg: Config, model: str) -> dict[str, Any]:
     return status(cfg, value)
 
 
+def _is_ephemeral_uvx() -> bool:
+    def path_parts(path: Path) -> tuple[str, ...]:
+        return tuple(part.casefold() for part in path.parts)
+
+    cache_dir = os.environ.get("UV_CACHE_DIR")
+    cache = Path(cache_dir).expanduser() if cache_dir else None
+    cache_roots = {path_parts(cache.absolute()), path_parts(cache.resolve())} if cache else set()
+    for runtime in (Path(sys.executable), Path(sys.prefix)):
+        # A uv environment can point at a shared Python via a symlink.
+        for parts in {path_parts(runtime.absolute()), path_parts(runtime.resolve())}:
+            for index, part in enumerate(parts):
+                if not part.startswith(("archive-v", "ephemeral", "environments-v")):
+                    continue
+                parent = parts[:index]
+                if (any(parent[:len(root)] == root for root in cache_roots)
+                        or parent[-1:] in {("uv",), ("uv-cache",)}
+                        or parent[-2:] == ("uv", "cache")):
+                    return True
+    return False
+
+
+def detect_python_installer() -> dict[str, Any]:
+    if _is_ephemeral_uvx():
+        mode, prefix = "ephemeral_uvx", None
+    elif importlib.util.find_spec("pip") is not None:
+        mode, prefix = "pip", [sys.executable, "-m", "pip", "install"]
+    elif uv := shutil.which("uv"):
+        mode, prefix = "uv_pip", [uv, "pip", "install", "--python", sys.executable]
+    else:
+        mode, prefix = "unavailable", None
+    return {"mode": mode, "can_install_python_extras": prefix is not None, "cmd_prefix": prefix}
+
+
+def install_extra_runtime(extra: str) -> dict[str, Any]:
+    if extra not in _ASR_EXTRAS:
+        raise Video2AgentError("E_INSTALL_COMPONENT", "无法启用所选本地语音识别组件。")
+    installer = detect_python_installer()
+    pkg = f"video2agent[{extra}]=={__version__}"
+    mode = installer["mode"]
+    prefix = installer["cmd_prefix"]
+    if mode == "ephemeral_uvx":
+        raise Video2AgentError(
+            "E_EPHEMERAL_ENV", "当前是临时会话，请先长期安装再启用本地语音识别。",
+            f'uv tool install "video2agent[{extra}]"',
+        )
+    command = "uv tool install" if mode == "uv_pip" else "pip install"
+    remedy = f'{command} "{pkg}"'
+    if prefix is None:
+        raise Video2AgentError("E_INSTALL_COMPONENT", "当前环境无法自动启用本地语音识别。", remedy)
+
+    for index in ("https://pypi.org/simple", "https://pypi.tuna.tsinghua.edu.cn/simple"):
+        try:
+            proc = subprocess.run(
+                [*prefix, "--index-url", index, pkg],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=300, **no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOG.debug("ASR runtime install failed at %s: %s", index, exc)
+            continue
+        if proc.returncode == 0:
+            importlib.invalidate_caches()
+            return {"ok": True, "extra": extra}
+        _LOG.debug("ASR runtime install failed at %s: %s", index, proc.stderr or proc.stdout)
+    raise Video2AgentError("E_INSTALL_COMPONENT", "无法启用本地语音识别。", remedy)
+
+
+def setup_local_asr(cfg: Config, model: str = "") -> dict[str, Any]:
+    value = _clean_model(model or str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
+    asr = select(cfg, value)["asr"]
+    extra = asr["extra"]
+    install_needed = not asr["runtime_available"]
+    download_needed = not asr["cached"]
+    if install_needed:
+        install_extra_runtime(extra)
+        available = (
+            fast_asr.fast_asr_runtime_available(value) if extra == "fast-asr" else asr_runtime_available()
+        )
+        if not available:
+            raise Video2AgentError(
+                "E_ASR_MISSING", "本地语音识别尚未就绪。", "请重新打开终端后再运行 video2agent models setup。",
+            )
+    if download_needed:
+        download(cfg, value)
+    result = status(cfg, value)
+    if not result["asr"]["usable"]:
+        raise Video2AgentError("E_ASR_MISSING", "本地语音识别尚未就绪。", "请再次运行 video2agent models setup。")
+    return {
+        "ok": True, "model": value, "extra": extra,
+        "installed_runtime": install_needed, "downloaded_model": download_needed,
+        **result,
+    }
+
+
 def download(cfg: Config, model: str = "") -> dict[str, Any]:
-    value = _clean_model(model or str(cfg.get("asr_model") or "small"))
+    value = _clean_model(model or str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
+    if fast_asr.is_fast_asr_model(value):
+        return fast_asr.download_fast_asr(cfg, value)
     try:
         from faster_whisper import WhisperModel
     except Exception as exc:  # noqa: BLE001
@@ -266,7 +425,10 @@ def download(cfg: Config, model: str = "") -> dict[str, Any]:
 
 
 def uninstall(cfg: Config, model: str = "") -> dict[str, Any]:
-    value = _clean_model(model or str(cfg.get("asr_model") or "small"))
+    value = _clean_model(model or str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
+    if fast_asr.is_fast_asr_model(value):
+        removed = fast_asr.uninstall_fast_asr(cfg, value)
+        return {"ok": True, "model": value, "removed": removed, **status(cfg, value)}
     path = whisper_cache_dir(value)
     if not path.is_dir():
         return {"ok": True, "model": value, "removed": False, **status(cfg, value)}

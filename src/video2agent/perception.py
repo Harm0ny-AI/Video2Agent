@@ -25,6 +25,7 @@ from .ffmpeg_tools import resolve_tool
 from .util import Video2AgentError, no_window_kwargs, not_ready_error
 
 DECODE_W, DECODE_H = 160, 90
+ROI_DECODE_W, ROI_DECODE_H = 320, 180
 ROWS, COLS = 5, 8
 THUMB_W, THUMB_H = 40, 22
 CHUNK_FRAMES = 120
@@ -41,6 +42,7 @@ MOMENT_RATIO = 3.0
 MOMENT_NMS_MS = 600
 LOOP_MIN_SIM = 0.9
 LOOP_MIN_PROMINENCE = 0.15  # a loop must beat its own median lag similarity
+LOOP_ACTIVE_SCORE = 0.04
 BUSY_MOTION = 0.30          # a shot this active is described by motion, not moments
 FLAT_STD = 8.0              # a cell this flat has no structure to correlate
 FLICKER_RATIO = 5.0           # raw/structural; measured 12.7-290 on flicker fixtures
@@ -64,6 +66,82 @@ def _require_tool(name: str, home: Path | None = None) -> str:
     return require_media_tool(name, home, auto_install=True)
 
 
+def _parse_roi(roi: str) -> tuple[float, float, float, float]:
+    try:
+        x, y, w, h = map(float, roi.split(","))
+        if 0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1:
+            return max(0.0, x), max(0.0, y), min(w, 1 - x), min(h, 1 - y)
+    except (AttributeError, ValueError):
+        pass
+    raise Video2AgentError("E_ARGS", "roi must be normalized x,y,w,h with positive width and height.")
+
+
+def _moment_cell_box(cell_arr: np.ndarray, moment: dict[str, Any],
+                     start_ms: int, fps: int) -> tuple[int, int, int, int]:
+    """Expand a moment's peak cell to its connected active cells on that frame."""
+    r, c = int(moment["cell"][0]), int(moment["cell"][1])
+    if len(cell_arr) == 0:
+        return r, c, r, c
+    idx = max(0, min(len(cell_arr) - 1, round((moment["t_ms"] - start_ms) * fps / 1000.0) - 1))
+    grid = cell_arr[idx]
+    peak = float(grid[r, c])
+    if peak < 0.25:
+        return r, c, r, c
+    threshold = max(0.25, peak * 0.35)
+    rows, cols = grid.shape
+    seen = {(r, c)}
+    stack = [(r, c)]
+    r0 = r1 = r
+    c0 = c1 = c
+    while stack:
+        cr, cc = stack.pop()
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) not in seen and float(grid[nr, nc]) >= threshold:
+                    seen.add((nr, nc))
+                    stack.append((nr, nc))
+                    r0, r1 = min(r0, nr), max(r1, nr)
+                    c0, c1 = min(c0, nc), max(c1, nc)
+    return r0, c0, r1, c1
+
+
+def _grid_to_crop(r0: int, c0: int, r1: int, c1: int, rows: int, cols: int,
+                  roi: tuple[float, float, float, float] | None = None,
+                  pad_cells: float = 0.35) -> str:
+    """Convert an inclusive grid box into a normalized full-frame crop."""
+    x, y, w, h = roi if roi is not None else (0.0, 0.0, 1.0, 1.0)
+    left = x + w * max(0.0, (c0 - pad_cells) / cols)
+    top = y + h * max(0.0, (r0 - pad_cells) / rows)
+    right = x + w * min(1.0, (c1 + 1 + pad_cells) / cols)
+    bottom = y + h * min(1.0, (r1 + 1 + pad_cells) / rows)
+    # Quantize to four decimals so the rounded crop stays inside the frame and
+    # remains usable by video_frames even for a sub-0.0001 region at an edge.
+    unit = 10_000
+    xi = max(0, min(unit - 1, round(left * unit)))
+    yi = max(0, min(unit - 1, round(top * unit)))
+    wi = max(1, min(unit - xi, round((right - left) * unit)))
+    hi = max(1, min(unit - yi, round((bottom - top) * unit)))
+    return ",".join(f"{value / unit:.4f}" for value in (xi, yi, wi, hi))
+
+
+def _roi_filter(roi: tuple[float, float, float, float], width: int, height: int
+                ) -> tuple[str, tuple[float, float, float, float], int]:
+    x, y, w, h = roi
+    if width > 0 and height > 0:
+        cw = min(width, max(2, math.floor(width * w / 2) * 2))
+        ch = min(height, max(2, math.floor(height * h / 2) * 2))
+        cx = min(width - cw, math.floor(width * x))
+        cy = min(height - ch, math.floor(height * y))
+        return f"crop={cw}:{ch}:{cx}:{cy}:exact=1", (cx / width, cy / height, cw / width, ch / height), cw
+    # Keep the crop usable if only ffmpeg can determine the input dimensions.
+    return (
+        rf"crop=min(iw\,max(2\,floor(iw*{w}/2)*2)):min(ih\,max(2\,floor(ih*{h}/2)*2)):"
+        rf"min(iw-ow\,floor(iw*{x})):min(ih-oh\,floor(ih*{y})):exact=1",
+        roi, ROI_DECODE_W,
+    )
+
+
 def _read_exact(stream: Any, size: int) -> bytes:
     """Read up to size bytes, looping: a pipe read may return short."""
     chunks = []
@@ -78,16 +156,21 @@ def _read_exact(stream: Any, size: int) -> bytes:
 
 
 def _decode_frames(path: str, fps: int, start_s: float, dur_s: float,
-                   max_frames: int, *, home: Path | None = None) -> Iterator[np.ndarray]:
+                   max_frames: int, *, home: Path | None = None,
+                   crop_filter: str | None = None) -> Iterator[np.ndarray]:
     ff = _require_tool("ffmpeg", home)
-    frame_bytes = DECODE_W * DECODE_H * 3
+    width, height = (ROI_DECODE_W, ROI_DECODE_H) if crop_filter else (DECODE_W, DECODE_H)
+    filters = [f"fps={fps}", f"scale={width}:{height}"]
+    if crop_filter:
+        filters.insert(1, crop_filter)
+    frame_bytes = width * height * 3
     cmd = [
         ff, "-v", "error",
         # -ss before -i seeks instead of decoding the prefix; -t bounds the window.
         "-ss", f"{max(0.0, start_s):.3f}",
         "-i", path,
         "-t", f"{max(0.001, dur_s):.3f}",
-        "-vf", f"fps={fps},scale={DECODE_W}:{DECODE_H}",
+        "-vf", ",".join(filters),
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ]
     # stderr is never read here: PIPE + a noisy/corrupt input fills the 64KB pipe
@@ -104,7 +187,7 @@ def _decode_frames(path: str, fps: int, start_s: float, dur_s: float,
             if usable == 0:
                 break
             block = np.frombuffer(buf[:usable * frame_bytes], dtype=np.uint8)
-            block = block.reshape(usable, DECODE_H, DECODE_W, 3)
+            block = block.reshape(usable, height, width, 3)
             for i in range(usable):
                 yield block[i]
                 emitted += 1
@@ -144,7 +227,7 @@ def _ncc(a: np.ndarray, b: np.ndarray) -> float:
 
 def _cell_stats(prev_rgb: np.ndarray, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Per-cell structural change (1-NCC on luma) and colour change (mean |dRGB|)."""
-    ch, cw = DECODE_H // ROWS, DECODE_W // COLS
+    ch, cw = rgb.shape[0] // ROWS, rgb.shape[1] // COLS
     # Frames are (H, W, 3): the row bound is axis 0 and the column bound is axis 1.
     pa = prev_rgb[:ROWS * ch, :COLS * cw, :].reshape(ROWS, ch, COLS, cw, 3)
     pb = rgb[:ROWS * ch, :COLS * cw, :].reshape(ROWS, ch, COLS, cw, 3)
@@ -342,7 +425,7 @@ def _probe(path: str, *, home: Path | None = None) -> dict[str, Any]:
     import json as _json
     out = subprocess.run(
         [ff, "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,avg_frame_rate:format=duration",
+         "-show_entries", "stream=width,height,avg_frame_rate:stream_side_data=rotation:format=duration",
          "-of", "json", path],
         capture_output=True, text=True, **no_window_kwargs(),
     ).stdout
@@ -361,8 +444,9 @@ def _probe(path: str, *, home: Path | None = None) -> dict[str, Any]:
         duration_ms = int(float((data.get("format") or {}).get("duration") or 0) * 1000)
     except ValueError:
         duration_ms = 0
+    rotation = next((side["rotation"] for side in stream.get("side_data_list", []) if "rotation" in side), 0)
     return {"width": int(stream.get("width") or 0), "height": int(stream.get("height") or 0),
-            "fps": round(nominal, 2), "duration_ms": duration_ms}
+            "fps": round(nominal, 2), "duration_ms": duration_ms, "rotation": rotation}
 
 
 def _flicker(luma: np.ndarray, fps: int, raw: np.ndarray,
@@ -381,57 +465,61 @@ def _flicker(luma: np.ndarray, fps: int, raw: np.ndarray,
     return {"hz": round(peak, 2), "ratio": round(ratio, 1), "kind": kind}
 
 
-def _loop(thumbs: list[np.ndarray], fps: int,
-          shots: list[dict[str, Any]],
-          start_ms: int = 0) -> dict[str, Any] | None:
+def _loop_span(thumbs: list[np.ndarray], fps: int, i0: int, i1: int,
+               start_ms: int) -> dict[str, Any] | None:
     """Loop as appearance repetition, not energy autocorrelation: a sine motion
-    repeats at half its period in energy, which is a known false period.
+    repeats at half its period in energy, which is a known false period."""
+    n = i1 - i0
+    min_lag = max(int(0.4 * fps), 4)
+    max_lag = n // 2
+    if n < max(int(1.5 * fps), 8) or max_lag <= min_lag:
+        return None
+    lag_sims = []
+    for lag in range(min_lag, max_lag + 1):
+        starts = range(i0, i1 - lag, max(1, (n - lag) // 12))
+        lag_sims.append((lag, float(np.mean([_ncc(thumbs[s], thumbs[s + lag]) for s in starts]))))
+    # A real loop needs a peak over its lag spectrum. Still images match at every lag.
+    spectrum = float(np.median([sim for _, sim in lag_sims]))
+    best: dict[str, Any] | None = None
+    for lag, sim in lag_sims:
+        if sim < LOOP_MIN_SIM or (sim - spectrum) < LOOP_MIN_PROMINENCE:
+            continue
+        cycles = (n - lag) / lag
+        if cycles < 2:
+            continue
+        if best is None or sim > best["sim"]:
+            half = lag // 2
+            half_sim = 0.0
+            if half >= min_lag:
+                starts = range(i0, i1 - half, max(1, (n - half) // 8))
+                half_sim = float(np.mean([_ncc(thumbs[s], thumbs[s + half]) for s in starts]))
+            best = {"found": True,
+                    "period_ms": int(round(lag * 1000 / fps)), "sim": round(sim, 3),
+                    "cycles": round(cycles, 1), "half_period_sim": round(half_sim, 3),
+                    "start_ms": start_ms + round(i0 * 1000 / fps),
+                    "end_ms": start_ms + int(i1 * 1000 / fps)}
+    return best
 
-    thumbs is window-local, so source-time shot bounds are converted back by
-    subtracting start_ms. Using them directly made a windowed scan read a frame
-    pair seconds away from the shot it was analysing (or nothing at all)."""
+
+def _loop(thumbs: list[np.ndarray], fps: int, shots: list[dict[str, Any]],
+          start_ms: int = 0, *, score: np.ndarray | None = None) -> dict[str, Any]:
     best: dict[str, Any] | None = None
     for shot in shots:
+        # The shot bounds are in source time and thumbnails are window-local.
         i0 = max(0, int(round((shot["start_ms"] - start_ms) * fps / 1000.0)))
         i1 = min(len(thumbs), int(round((shot["end_ms"] - start_ms) * fps / 1000.0)))
-        n = i1 - i0
-        if n < max(int(1.5 * fps), 8):
-            continue
-        if float(shot.get("motion") or 0.0) < 0.02:
-            continue
-        min_lag = max(int(0.4 * fps), 4)
-        max_lag = n // 2
-        if max_lag <= min_lag:
-            continue
-        lag_sims: list[tuple[int, float]] = []
-        for lag in range(min_lag, max_lag + 1):
-            starts = range(i0, max(i0 + 1, i1 - lag), max(1, (n - lag) // 12))
-            sims = [_ncc(thumbs[s], thumbs[s + lag]) for s in starts]
-            if not sims:
-                continue
-            lag_sims.append((lag, float(np.mean(sims))))
-        if not lag_sims:
-            continue
-        # A still-ish shot matches at every lag; a real loop is a *peak* over
-        # its own lag spectrum, not just a high similarity somewhere.
-        spectrum = float(np.median([sim for _, sim in lag_sims]))
-        for lag, sim in lag_sims:
-            if sim < LOOP_MIN_SIM or (sim - spectrum) < LOOP_MIN_PROMINENCE:
-                continue
-            cycles = (n - lag) / lag
-            if cycles < 2:
-                continue
-            if best is None or sim > best["sim"]:
-                half = lag // 2
-                half_sim = 0.0
-                if half >= min_lag:
-                    half_starts = range(i0, max(i0 + 1, i1 - half), max(1, (n - half) // 8))
-                    half_sims = [_ncc(thumbs[s], thumbs[s + half]) for s in half_starts]
-                    half_sim = float(np.mean(half_sims)) if half_sims else 0.0
-                best = {"found": True,
-                        "period_ms": int(round(lag * 1000 / fps)), "sim": round(sim, 3),
-                        "cycles": round(cycles, 1),
-                        "half_period_sim": round(half_sim, 3)}
+        candidate = None
+        if float(shot.get("motion") or 0.0) >= 0.02:
+            candidate = _loop_span(thumbs, fps, i0, i1, start_ms)
+        if candidate is None and score is not None and i1 > i0 + 1:
+            # Score i describes the transition between thumbnails i and i+1.
+            active = np.flatnonzero(score[i0:i1 - 1] >= LOOP_ACTIVE_SCORE)
+            if len(active):
+                first, end = i0 + int(active[0]), i0 + int(active[-1]) + 2
+                if (first, end) != (i0, i1):
+                    candidate = _loop_span(thumbs, fps, first, end, start_ms)
+        if candidate is not None and (best is None or candidate["sim"] > best["sim"]):
+            best = candidate
     # Never a bare null: "no loop" and "not measurable here" are different facts.
     return best if best else {"found": False, "reason": "not_detected"}
 
@@ -475,8 +563,20 @@ def _require_window(duration_ms: int, explicit: bool) -> None:
 def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
                     fps: int | None = None,
                     max_frames: int = MAX_FRAMES,
-                    brief: bool = False, home: Path | None = None) -> dict[str, Any]:
+                    brief: bool = False, home: Path | None = None, roi: str | None = None,
+                    _include_comparison_metrics: bool = False) -> dict[str, Any]:
+    requested_roi = _parse_roi(roi) if roi is not None else None
     probe = _probe(path, home=home)
+    width, height = probe.get("width", 0), probe.get("height", 0)
+    decode_w, decode_h = DECODE_W, DECODE_H
+    crop_filter, crop_roi = None, None
+    src_w = width or decode_w
+    if requested_roi is not None:
+        # FFmpeg applies display rotation before the crop filter runs.
+        quarter_turn = abs(float(probe.get("rotation", 0)) % 180 - 90) < 1
+        src_w, src_h = (height, width) if quarter_turn else (width, height)
+        crop_filter, crop_roi, src_w = _roi_filter(requested_roi, src_w, src_h)
+        decode_w, decode_h = ROI_DECODE_W, ROI_DECODE_H
     duration_ms = int(end_ms or probe.get("duration_ms") or 0) - int(start_ms or 0)
     if duration_ms <= 0:
         raise Video2AgentError(
@@ -504,8 +604,9 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
     prev_rgb: np.ndarray | None = None
     frames = 0
     capped = False
-    ch, cw = DECODE_H // ROWS, DECODE_W // COLS
-    for frame in _decode_frames(path, fps, start_ms / 1000.0, duration_ms / 1000.0, max_frames, home=home):
+    ch, cw = decode_h // ROWS, decode_w // COLS
+    for frame in _decode_frames(path, fps, start_ms / 1000.0, duration_ms / 1000.0,
+                                max_frames, home=home, crop_filter=crop_filter):
         rgb = frame.astype(np.float32)
         luma = rgb.mean(axis=2)
         luma_mean.append(float(luma.mean()))
@@ -564,14 +665,18 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
     shots = _shot_rows(bounds, score_arr, int(start_ms), fps)
     moments = _moment_events(score_arr, cell_arr, color_arr, fps, shots, cuts,
                              int(start_ms))
+    for moment in moments:
+        r0, c0, r1, c1 = _moment_cell_box(cell_arr, moment, int(start_ms), fps)
+        moment["crop"] = _grid_to_crop(r0, c0, r1, c1, ROWS, COLS, roi=crop_roi)
     for shot in shots:
         shot.pop("_baseline", None)
 
     cell_var = np.maximum(0.0, cell_sq / frames - (cell_sum / frames) ** 2)
     cell_std = np.sqrt(cell_var)
-    static_cells = int((cell_std < 2.0).sum())
-    active_cells = int(ROWS * COLS - static_cells)
-    active_pos = np.argwhere(cell_std >= 2.0)
+    active_mask = cell_std >= 2.0
+    active_pos = np.argwhere(active_mask)
+    active_cells = len(active_pos)
+    static_cells = ROWS * COLS - active_cells
     bbox = None
     if len(active_pos):
         r0, c0 = active_pos.min(axis=0)
@@ -592,7 +697,7 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
 
     compact_shots, shot_count = _compact_shots(shots)
     cut_times = [int(c["t_ms"]) for c in cuts]
-    loop = _loop(thumbs, fps, shots, int(start_ms))
+    loop = _loop(thumbs, fps, shots, int(start_ms), score=score_arr)
     window_end = int(start_ms + frames * 1000 / fps)
     payload: dict[str, Any] = {
         "ok": True,
@@ -600,11 +705,11 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
         "video_id": None,
         "duration_ms": window_end - int(start_ms),
         "window": {"start_ms": int(start_ms), "end_ms": window_end},
-        "media": {"w": int(probe.get("width") or 0), "h": int(probe.get("height") or 0),
+        "media": {"w": width, "h": height,
                   "fps_nominal": float(probe.get("fps") or 0),
-                  "decode_w": DECODE_W, "decode_h": DECODE_H},
+                  "decode_w": decode_w, "decode_h": decode_h},
         "sampling": {"fps": fps, "frames": frames, "grid": [ROWS, COLS],
-                     "min_change_px": round(int(probe.get("width") or DECODE_W) / DECODE_W * MIN_CHANGE_PX, 1)},
+                     "min_change_px": round(src_w / decode_w * MIN_CHANGE_PX, 4 if requested_roi else 1)},
         "coverage": {"flicker_max_hz": round(fps / 2.0, 2), "cuts": "hard",
                      "camera": "not measured", "capped": capped},
         "shots": compact_shots,
@@ -612,7 +717,8 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
         "shots_merged": shot_count > len(compact_shots),
         "moments": moments,
         "regions": {"static": static_cells, "active": active_cells,
-                    "of": ROWS * COLS, "bbox": bbox},
+                    "of": ROWS * COLS, "bbox": bbox,
+                    "crop": _grid_to_crop(*bbox, ROWS, COLS, roi=crop_roi, pad_cells=0) if bbox else None},
         "rhythm": {"shots": len(shots),
                    "median_shot_ms": int(np.median([s["end_ms"] - s["start_ms"] for s in shots])) if shots else 0,
                    "loop": loop},
@@ -622,6 +728,11 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
                                         raw_arr, g_arr)},
         "warnings": warnings,
     }
+    if requested_roi is not None:
+        payload["roi"] = [round(value, 4) for value in requested_roi]
+    if _include_comparison_metrics:
+        # Measure before brief mode drops rows. Only the comparison uses the mask.
+        payload["_comparison_metrics"] = (active_mask, len(moments), round(float(score_arr.mean()), 3))
     if shot_count > len(compact_shots):
         # The row budget merged shots; the merged rows are still valid boundaries
         # but not the real cut list. Expose it once, capped, so a fast-cut video
@@ -636,7 +747,7 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
         payload["cuts_truncated"] = len(cut_times) > 40
         payload["shots"] = []
         payload["moments"] = [
-            {key: m[key] for key in ("t_ms", "onset_ms", "kind", "cell")}
+            {key: m[key] for key in ("t_ms", "onset_ms", "kind", "cell", "crop")}
             for m in moments[:4]
         ]
     return payload
@@ -644,7 +755,20 @@ def _perceive_media(path: str, *, start_ms: int = 0, end_ms: int | None = None,
 
 def perceive(cfg: Any, video_id: str, *, start_ms: int | None = None,
              end_ms: int | None = None, fps: int | None = None,
-             max_frames: int = MAX_FRAMES, brief: bool = False) -> dict[str, Any]:
+             max_frames: int = MAX_FRAMES, brief: bool = False, roi: str | None = None,
+             compare_video_id: str | None = None) -> dict[str, Any]:
+    if compare_video_id is not None:
+        return compare_perceive(cfg, video_id, compare_video_id, start_ms=start_ms, end_ms=end_ms,
+                                fps=fps, max_frames=max_frames, brief=brief, roi=roi)
+    return _perceive_video(cfg, video_id, start_ms=start_ms, end_ms=end_ms, fps=fps,
+                           max_frames=max_frames, brief=brief, roi=roi)
+
+
+def _perceive_video(cfg: Any, video_id: str, *, start_ms: int | None, end_ms: int | None,
+                    fps: int | None, max_frames: int, brief: bool, roi: str | None,
+                    include_comparison_metrics: bool = False) -> dict[str, Any]:
+    if roi is not None:
+        _parse_roi(roi)  # Validate before retrieving any deferred media.
     with Database(cfg.db_path) as db:
         video = db.get_video(video_id)
     if not video:
@@ -669,12 +793,48 @@ def perceive(cfg: Any, video_id: str, *, start_ms: int | None = None,
         )
     source = str(video.get("source_path") or "")
     payload = _perceive_media(source, start_ms=start, end_ms=end, fps=fps,
-                              max_frames=max_frames, brief=brief, home=cfg.home)
+                              max_frames=max_frames, brief=brief, home=cfg.home, roi=roi,
+                              _include_comparison_metrics=include_comparison_metrics)
     payload["video_id"] = video_id
     payload["media"]["w"] = int(video.get("width") or payload["media"]["w"])
     payload["media"]["h"] = int(video.get("height") or payload["media"]["h"])
     payload["media"]["fps_nominal"] = float(video.get("fps") or payload["media"]["fps_nominal"])
-    if payload["media"]["w"]:
+    if roi is None and payload["media"]["w"]:
         payload["sampling"]["min_change_px"] = round(
             payload["media"]["w"] / DECODE_W * MIN_CHANGE_PX, 1)
     return payload
+
+
+def compare_perceive(cfg: Any, before_id: str, after_id: str, *, start_ms: int | None = None,
+                     end_ms: int | None = None, fps: int | None = None,
+                     max_frames: int = MAX_FRAMES, brief: bool = False,
+                     roi: str | None = None) -> dict[str, Any]:
+    before, after = (
+        _perceive_video(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps,
+                        max_frames=max_frames, brief=brief, roi=roi, include_comparison_metrics=True)
+        for vid in (before_id, after_id)
+    )
+    before_mask, before_moments, before_motion = before.pop("_comparison_metrics")
+    after_mask, after_moments, after_motion = after.pop("_comparison_metrics")
+    before_flicker = before["capture"]["flicker"]["kind"]
+    after_flicker = after["capture"]["flicker"]["kind"]
+    before_gaps = (before["capture"]["pts"] or {}).get("gaps")
+    after_gaps = (after["capture"]["pts"] or {}).get("gaps")
+    return {
+        "ok": True, "vpm": 1, "video_id": before_id, "compare_video_id": after_id,
+        "before": before, "after": after,
+        "comparison": {
+            "gained_cells": np.argwhere(after_mask & ~before_mask).tolist(),
+            "lost_cells": np.argwhere(before_mask & ~after_mask).tolist(),
+            "same_active_cells": int((before_mask & after_mask).sum()),
+            "active_cells_delta": after["regions"]["active"] - before["regions"]["active"],
+            "cut_count_delta": after["shot_count"] - before["shot_count"],
+            "moment_count_delta": after_moments - before_moments,
+            "motion_mean": {"before": before_motion, "after": after_motion,
+                            "delta": round(after_motion - before_motion, 3)},
+            "flicker": {"before": before_flicker, "after": after_flicker,
+                        "resolved": bool(before_flicker and not after_flicker)},
+            "pts_gaps": {"before": before_gaps, "after": after_gaps,
+                         "delta": after_gaps - before_gaps if before_gaps is not None and after_gaps is not None else None},
+        },
+    }

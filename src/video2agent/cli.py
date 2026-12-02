@@ -388,13 +388,14 @@ def _emit(data: Any, as_json: bool, *, compact: bool = False) -> None:
     print(json_dumps(data, indent=2))
 
 
-def _err(exc: Exception, as_json: bool) -> int:
+def _err(exc: Exception, as_json: bool, *, show_code: bool = True) -> int:
     if isinstance(exc, Video2AgentError):
         payload = {"ok": False, "error": exc.as_dict()}
         if as_json:
             print(json_dumps(payload, indent=2))
         else:
-            print(f"ERROR [{exc.code}] {exc.message}")
+            prefix = f"ERROR [{exc.code}]" if show_code else "ERROR"
+            print(f"{prefix} {exc.message}")
             if exc.remedy:
                 print(f"  fix: {exc.remedy}")
         return 1
@@ -506,15 +507,32 @@ def _print_evidence(data: dict[str, Any]) -> None:
 
 
 def _print_perceive(data: dict) -> None:
+    if "comparison" in data:
+        comparison = data["comparison"]
+        print(f"{data['video_id']} → {data['compare_video_id']}")
+        print(f"Active cells gained={comparison['gained_cells']} lost={comparison['lost_cells']} "
+              f"shared={comparison['same_active_cells']}")
+        print(f"Change in cuts={comparison['cut_count_delta']:+d} "
+              f"moments={comparison['moment_count_delta']:+d} "
+              f"mean motion={comparison['motion_mean']['delta']:+.3f}")
+        for label, key in (("Flicker", "flicker"), ("Timestamp gaps", "pts_gaps")):
+            metric = comparison[key]
+            print(f"{label} {metric['before']} → {metric['after']}")
+        return
     print(f"{data.get('duration_ms', 0)} ms · {data.get('shot_count', 0)} shot(s)")
     for s in data.get("shots") or []:
         print(f"SHOT {format_timecode(s['start_ms'])}-{format_timecode(s['end_ms'])} "
               f"motion={s['motion']} peak={format_timecode(s['peak_ms'])}")
     for m in data.get("moments") or []:
-        print(f"MOMENT {format_timecode(m['t_ms'])} {m['kind']} "
-              f"score={m['score']} cell={m['cell']} settles={m['settles']}")
+        detail = f"cell={m['cell']}"
+        if "score" in m:
+            detail = f"score={m['score']} {detail} settles={m['settles']}"
+        print(f"MOMENT {format_timecode(m['t_ms'])} {m['kind']} {detail} crop={m['crop']}")
+    region_crop = (data.get("regions") or {}).get("crop")
+    if region_crop:
+        print(f"REGION crop={region_crop}")
     loop = (data.get("rhythm") or {}).get("loop")
-    if loop:
+    if loop and loop["found"]:
         print(f"LOOP {loop['period_ms']} ms sim={loop['sim']} cycles={loop['cycles']}")
     pts = (data.get("capture") or {}).get("pts")
     if pts:
@@ -596,20 +614,24 @@ def _make_parser() -> argparse.ArgumentParser:
     d.add_argument("--after", default=None, help="Published on/after: 2026-10-01 or 7d")
     d.add_argument("--before", default=None, help="Published on/before: 2026-10-26 or 30d")
 
-    rv = cmd("resolve", "Read video title/cover/duration without downloading")
+    rv = cmd("resolve", "Preview video metadata or playlist entries without downloading")
     rv.add_argument("url")
+    rv.add_argument("--community", action="store_true", help="Include pinned/top comments and Bilibili danmaku highlights")
+    rv.add_argument("--playlist", action="store_true", help="Include the YouTube playlist linked from a video URL")
 
     oi = cmd("ocr-index", "Build the on-screen text index for one video")
     oi.add_argument("video_id")
     oi.add_argument("--dry-run", action="store_true", help="Only report how many frames and how long")
     oi.add_argument("--limit", type=int, default=None, help="Max frames to read (6-240)")
 
-    pc = cmd("perceive", "Motion, cut and change map (VPM) for one video")
+    pc = cmd("perceive", "Map motion, cuts and changes in a video or compare two recordings")
     pc.add_argument("video_id")
     pc.add_argument("--start", default=None, help="Window start (00:10:00 or milliseconds)")
     pc.add_argument("--end", default=None, help="Window end (exclusive)")
     pc.add_argument("--fps", type=int, default=None, help="Decode fps 1-30 (default by duration)")
     pc.add_argument("--max-frames", type=int, default=None, help="Decode cap (default 20000)")
+    pc.add_argument("--roi", metavar="x,y,w,h", help="Analyze a normalized crop at higher detail")
+    pc.add_argument("--compare", metavar="VID_B", help="Compare against this second video")
     pc.add_argument("--brief", action="store_true",
                     help="Survey mode: cuts + top 4 moments, no per-shot rows (~300 tokens)")
 
@@ -815,8 +837,12 @@ def _make_parser() -> argparse.ArgumentParser:
     dy.add_argument("--timeout", type=float, default=180.0, help="Seconds to wait for the QR scan")
 
     lm = cmd("models", "Manage local ASR, OCR, and FFmpeg components")
-    lm.add_argument("action", choices=["status", "select", "download", "uninstall", "select-ocr", "install-ffmpeg"])
-    lm.add_argument("--model", default=None, help="Preset name, HuggingFace model ID, or local CTranslate2 path")
+    lm.add_argument(
+        "action",
+        choices=["status", "select", "setup", "download", "uninstall", "select-ocr", "install-ffmpeg"],
+        help="Use setup to enable local speech recognition and download the selected model",
+    )
+    lm.add_argument("--model", default=None, help="Preset name, model repository ID, or local model path")
     lm.add_argument("--ocr-config", default=None, help="Local RapidOCR YAML config; empty selects the built-in model")
 
     w = sub.add_parser("worker", parents=[common], help=argparse.SUPPRESS)
@@ -1391,6 +1417,7 @@ def _run_douyin(args: Any, cfg: Any) -> dict[str, Any]:
             )
         return browser.profiles(
             raw,
+            cookie_path=cookies,
             entry_timeout_s=float(getattr(args, "entry_timeout", 12.0)),
         )
     if action == "status":
@@ -1449,6 +1476,8 @@ def _run_models(args: Any, cfg: Any) -> dict[str, Any]:
         return local_models.status(cfg, getattr(args, "model", None))
     if action == "select":
         return local_models.select(cfg, str(getattr(args, "model", "") or ""))
+    if action == "setup":
+        return local_models.setup_local_asr(cfg, args.model or "")
     if action == "download":
         return local_models.download(cfg, str(getattr(args, "model", None) or ""))
     if action == "uninstall":
@@ -1761,10 +1790,32 @@ def main(argv: list[str] | None = None) -> int:
                 _print_discover(data)
             return 0
         if args.command == "resolve":
-            data = resolve_info(cfg, args.url)
-            _emit(data, as_json)
-            if not as_json:
-                print(f"{data.get('title')}  {data.get('duration')}  {data.get('uploader') or ''}")
+            data = resolve_info(cfg, args.url, community=args.community, playlist=args.playlist)
+            if as_json:
+                _emit(data, as_json)
+            else:
+                if data["kind"] == "playlist":
+                    print(f"{data.get('title')}  {len(data['parts'])}/{data['total']} playlist entries")
+                else:
+                    print(f"{data.get('title')}  {data.get('duration')}  {data.get('uploader') or ''}")
+                    if data.get("chapters"):
+                        print(f"Chapters: {len(data['chapters'])}")
+                    if data.get("parts"):
+                        print(f"Parts: {len(data['parts'])}/{data['parts_count']}")
+                    if data.get("collection"):
+                        collection = data["collection"]
+                        print(f"Collection: {collection['title']}  {len(collection['episodes'])}/{collection['total']} episodes")
+                    if data.get("playlist"):
+                        listing = data["playlist"]
+                        print(f"Playlist: {listing['title']}  {len(listing['entries'])}/{listing['total']} entries")
+                    if data.get("comments"):
+                        comments = data["comments"]
+                        print(f"Top comments: {len(comments['items'])} shown, {comments['total']} total")
+                    if data.get("danmaku"):
+                        danmaku = data["danmaku"]
+                        print(f"Danmaku: {danmaku['total']} messages, {len(danmaku['peaks'])} peaks")
+                for warning in data.get("warnings", []):
+                    print(warning["message"], file=sys.stderr)
             return 0
         if args.command == "ingest":
             if getattr(args, "confirm", False):
@@ -1864,10 +1915,11 @@ def main(argv: list[str] | None = None) -> int:
 
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
+            compare_id = resolve_video_ref(cfg, args.compare) if args.compare is not None else None
             data = perceive(cfg, args.video_id, start_ms=start_ms, end_ms=end_ms,
                             fps=args.fps,
                             max_frames=int(args.max_frames or MAX_FRAMES),
-                            brief=bool(args.brief))
+                            brief=bool(args.brief), roi=args.roi, compare_video_id=compare_id)
             if as_json:
                 _emit(data, True)
             else:
@@ -2265,7 +2317,10 @@ def main(argv: list[str] | None = None) -> int:
             _emit(result, as_json)
             return 0 if result.get("ok", True) else 1
         if args.command == "models":
-            result = _run_models(args, cfg)
+            try:
+                result = _run_models(args, cfg)
+            except Video2AgentError as exc:
+                return _err(exc, as_json, show_code=args.action != "setup")
             _emit(result, as_json)
             return 0 if result.get("ok", True) else 1
         raise Video2AgentError("E_ARGS", f"Unknown command: {args.command}")

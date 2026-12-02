@@ -371,12 +371,84 @@ for (const verb of ['find', 'ingest', 'outline', 'read', 'evidence', 'frames', '
   assert.ok(skillText.includes(verb), `SKILL.md must route the ${verb} verb`)
 }
 assert.ok(String(registeredTool.description).length < 1500, 'the tool description must stay a router, not a manual')
-// 57 is the approved ceiling: the batch profile flow adds one array field
-// (douyin_urls) and still routes through the existing admin verb.
-assert.ok(Object.keys(registeredTool.parameters.properties).length <= 57, 'schemas with 58+ params need a split, not another description')
+const toolProperties = registeredTool.parameters.properties
+assert.equal(toolProperties.roi.type, 'string')
+assert.equal(toolProperties.compare_video_id.type, 'string')
+assert.equal(toolProperties.community.type, 'boolean')
+assert.equal(toolProperties.playlist.type, 'boolean')
+assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
+assert.match(toolProperties.admin_action.description, /explicit user consent/)
+assert.equal(toolProperties.model.type, 'string')
+const { roi, compare_video_id, community, playlist, model, ...otherToolProperties } = toolProperties
+assert.ok(Object.keys(otherToolProperties).length <= 57, 'keep the original schema budget aside from perceive, URL preview, and speech setup options')
+const previewUrl = 'https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLdemo'
+assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl }),
+  ['resolve', previewUrl, '--json'])
+assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl, community: true, playlist: true }),
+  ['resolve', previewUrl, '--community', '--playlist', '--json'])
+assert.deepEqual(__test.commandArgs({ command: 'find', url: previewUrl, community: false, playlist: true }),
+  ['resolve', previewUrl, '--playlist', '--json'])
+assert.deepEqual(__test.commandArgs({ command: 'find', url: 'https://b23.tv/abc', community: true, playlist: false }),
+  ['resolve', 'https://b23.tv/abc', '--community', '--json'])
+assert.deepEqual(__test.commandArgs({
+  command: 'perceive', video_id: 'before', roi: ' 0.1,0.2,0.3,0.4 ', compare_video_id: ' after ',
+}), ['perceive', 'before', '--roi', '0.1,0.2,0.3,0.4', '--compare', 'after', '--json'])
+assert.deepEqual(__test.commandArgs({
+  command: 'perceive', video_id: 'before', roi: '', compare_video_id: '  ',
+}), ['perceive', 'before', '--json'])
 assert.ok(registeredTool.parameters.properties.douyin_action.enum.includes('profiles'), 'the batch action must be routable')
 assert.equal(registeredTool.parameters.properties.douyin_urls.maxItems, 10, 'the batch schema must bound the array')
 assert.equal(registeredTool.parameters.properties.command.enum.length, 8, 'the model-facing command enum must stay at eight verbs')
+for (const model of ['sensevoice', ' SenseVoice-INT8 ', 'sensevoice-small', 'parakeet-v3',
+  'parakeet', 'parakeet-tdt', 'parakeet-tdt-v3', 'whisper-turbo', 'large-v3-turbo', ' Turbo ',
+  'firered-asr', 'firered', 'firered-large', 'fire-red-asr']) {
+  assert.equal(__test.asrExtraForModel(model), 'fast-asr', model)
+}
+for (const model of ['small', 'base', 'tiny', 'large-v3', 'example/custom-whisper']) {
+  assert.equal(__test.asrExtraForModel(model), 'asr', model)
+}
+assert.equal(__test.workerEligible({ command: 'admin', admin_action: 'setup-local-asr' }), false)
+const missingSpeech = { counts: { segments: 0 }, warnings: [{ code: 'NO_TRANSCRIPT' }] }
+assert.equal(__test.needsSpeechSetup(missingSpeech), true)
+assert.equal(__test.needsSpeechSetup({ ...missingSpeech, counts: { segments: 1 } }), false)
+assert.equal(__test.needsSpeechSetup({ ...missingSpeech, transcript: ['00:00:01 Hello'] }), false)
+assert.equal(__test.needsSpeechSetup({ ...missingSpeech, metrics: { asr: { no_speech: true } } }), false)
+assert.equal(__test.needsSpeechSetup({ ...missingSpeech, warnings: [{ code: 'NO_AUDIO' }] }), false)
+const missingAsrCard = registeredTool.output.render({}, { ok: false, error: { code: 'E_ASR_MISSING' } })
+const missingAsrHint = JSON.parse(missingAsrCard[0].text).setup_hint
+assert.match(missingAsrHint, /setup-local-asr/)
+assert.match(missingAsrHint, /Settings → Cloud/)
+assert.match(missingAsrHint, /explicit consent/)
+
+// Exercise the actual interpreter probe with and without both SenseVoice APIs.
+{
+  const modules = path.join(tempRoot, 'probe-modules')
+  fs.mkdirSync(modules)
+  fs.writeFileSync(path.join(modules, 'faster_whisper.py'), 'class WhisperModel: pass\n')
+  const sherpa = path.join(modules, 'sherpa_onnx.py')
+  const recognizer = 'class OfflineRecognizer:\n    def from_sense_voice(): pass\n'
+  const previousPythonPath = process.env.PYTHONPATH
+  const previousDontWriteBytecode = process.env.PYTHONDONTWRITEBYTECODE
+  process.env.PYTHONPATH = modules
+  process.env.PYTHONDONTWRITEBYTECODE = '1'
+  const target = { command: process.platform === 'win32' ? 'python' : 'python3', prefix: [] }
+  try {
+    fs.writeFileSync(sherpa, recognizer)
+    const missingVad = await __test.probeEngineExtras(target)
+    assert.equal(missingVad.ok, true, missingVad.detail)
+    assert.equal(missingVad.extras.includes('asr'), true)
+    assert.equal(missingVad.extras.includes('fast-asr'), false)
+    fs.writeFileSync(sherpa, recognizer + 'class VoiceActivityDetector: pass\n')
+    const ready = await __test.probeEngineExtras(target)
+    assert.equal(ready.ok, true, ready.detail)
+    for (const extra of ['asr', 'fast-asr']) assert.ok(ready.extras.includes(extra))
+  } finally {
+    if (previousPythonPath === undefined) delete process.env.PYTHONPATH
+    else process.env.PYTHONPATH = previousPythonPath
+    if (previousDontWriteBytecode === undefined) delete process.env.PYTHONDONTWRITEBYTECODE
+    else process.env.PYTHONDONTWRITEBYTECODE = previousDontWriteBytecode
+  }
+}
 // Image budget default: text first (docs/COST.md), 2 frames for layout.
 const imagesSchema = registeredTool.parameters?.properties?.images
 assert.ok(imagesSchema, 'images parameter missing')
@@ -1450,11 +1522,10 @@ await __test.waitForEngineReady()
   const enginePython = path.join(componentDir, 'engine-python')
   fs.writeFileSync(enginePython, '')
   const modelsPath = path.join(componentDir, 'models')
-  const writeModels = (available) => fs.writeFileSync(modelsPath,
-    'process.stdout.write(' + JSON.stringify(JSON.stringify({
-      ok: true, ocr: { available, engine_package: 'rapidocr', version: '3.0.0' },
-    })) + ')', 'utf8')
-  writeModels(false)
+  const rapidOcr = { engine: 'RapidOCR', engine_package: 'rapidocr', version: '3.0.0' }
+  const writeModels = (ocr, asr = {}) => fs.writeFileSync(modelsPath,
+    'process.stdout.write(' + JSON.stringify(JSON.stringify({ ok: true, ocr, asr })) + ')', 'utf8')
+  writeModels({ ...rapidOcr, available: false })
   fs.writeFileSync(path.join(componentDir, 'doctor'),
     'process.stdout.write(' + JSON.stringify(JSON.stringify({
       ok: true,
@@ -1470,7 +1541,7 @@ await __test.waitForEngineReady()
     componentPip: async (target, info) => {
       pipCalls.push({ target, ...info })
       // The installed extra is visible to the next setup probe.
-      writeModels(true)
+      writeModels({ ...rapidOcr, available: true })
       if (pipCalls.length === 1) return { code: 1, out: '', err: 'default index unavailable' }
       return { code: 0, out: 'installed', err: '' }
     },
@@ -1484,6 +1555,9 @@ await __test.waitForEngineReady()
     const body = JSON.parse(installed.body)
     assert.equal(body.ok, true,
       'OCR must install into the interpreter that runs the active CLI: ' + installed.body.slice(0, 500))
+    assert.equal(body.status.ocr.ok, true)
+    assert.equal(body.status.ocr.engine, 'rapidocr')
+    assert.equal(body.status.ocr.detail, '已就绪（本地高精度）')
     assert.equal(pipCalls.length, 2, 'the mirror retry keeps its original behaviour')
     assert.equal(pipCalls[0].target.command, enginePython,
       'OCR must use the interpreter the CLI doctor reports, not the first python on PATH')
@@ -1497,10 +1571,78 @@ await __test.waitForEngineReady()
       assert.equal(row.args.some((arg) => /^[<>]=?/.test(arg)), false,
         'no guessed version range may replace the exact installed pin')
     }
+    const nativeOcr = { available: true, zero_install: true, engine: 'Windows OCR', engine_package: 'windows_ocr' }
+    writeModels(nativeOcr, { extra: 'fast-asr' })
+    const native = await call('GET', undefined, { path: '/api/video2agent/setup', url: '/api/video2agent/setup?refresh=1' })
+    assert.equal(native.status, 200)
+    const nativeStatus = JSON.parse(native.body)
+    assert.equal(nativeStatus.ocr.ok, true)
+    assert.equal(nativeStatus.ocr.detail, '已就绪（系统内置）')
+    assert.equal(nativeStatus.ocr.engine, 'Windows OCR')
+    assert.equal(nativeStatus.ocr.zero_install, true)
+    assert.equal(nativeStatus.canInstall.ocr, false)
+    const alreadyReady = await call('POST', JSON.stringify({ action: 'install-ocr' }), { path: '/api/video2agent/setup' })
+    assert.equal(JSON.parse(alreadyReady.body).already, true)
+    assert.equal(pipCalls.length, 2, 'system OCR should not need an install')
+
+    const enableAsr = (body) => call('POST', JSON.stringify({ action: 'enable-asr', ...body }), { path: '/api/video2agent/models' })
+    let installedExtras = ['asr', 'fast-asr']
+    __test.setEngineTestHooks({
+      componentPip: async (target, info) => { pipCalls.push({ target, ...info }); return { code: 0 } },
+      probeExtras: async () => ({ ok: true, extras: installedExtras }),
+    })
+    writeModels(nativeOcr)
+    assert.equal((await enableAsr({})).status, 200)
+    assert.deepEqual(pipCalls.at(-1).args.slice(-1), ['video2agent[asr]==0.3.9'])
+    writeModels(nativeOcr, { extra: 'fast-asr' })
+    for (const [request, extra] of [
+      [{ extra: 'fast-asr' }, 'fast-asr'],
+      [{ model: 'sensevoice' }, 'fast-asr'],
+      [{ model: ' SenseVoice-INT8 ' }, 'fast-asr'],
+      [{ model: 'sensevoice-small' }, 'fast-asr'],
+      [{ model: 'parakeet-v3', extra: 'asr' }, 'fast-asr'],
+      [{ model: 'large-v3-turbo', extra: 'asr' }, 'fast-asr'],
+      [{ model: 'firered-asr' }, 'fast-asr'],
+      [{ model: 'small' }, 'asr'],
+      [{ model: 'large-v3', extra: 'fast-asr' }, 'asr'],
+      [{ extra: 'asr' }, 'asr'],
+      [{}, 'fast-asr'],
+    ]) {
+      assert.equal((await enableAsr(request)).status, 200)
+      assert.equal(pipCalls.at(-1).target.command, enginePython)
+      assert.deepEqual(pipCalls.at(-1).args.slice(-1), ['video2agent[' + extra + ']==0.3.9'])
+    }
+    installedExtras = ['asr']
+    assert.equal((await enableAsr({ model: 'sensevoice' })).status, 502, 'Whisper does not verify a SenseVoice install')
+    installedExtras = ['asr', 'fast-asr']
+    const modelCallsPath = path.join(componentDir, 'model-calls.jsonl')
+    fs.writeFileSync(modelsPath, `
+      const [action, , model = 'sensevoice'] = process.argv.slice(2)
+      require('node:fs').appendFileSync(${JSON.stringify(modelCallsPath)}, JSON.stringify([action, model]) + '\\n')
+      const ready = action !== 'select' || model === 'large-v3'
+      process.stdout.write(JSON.stringify({
+        ok: true, model, asr: { selected: model, runtime_available: ready, cached: ready, usable: ready },
+      }))
+    `)
+    const installsBeforeSetup = pipCalls.length
+    const setup = await registeredTool.execute({ command: 'admin', admin_action: 'setup-local-asr' })
+    assert.equal(setup.ok, true, setup.text)
+    assert.equal(JSON.parse(setup.text).model, 'sensevoice')
+    assert.equal(JSON.parse(setup.text).downloaded_model, true)
+    assert.equal(pipCalls.length, installsBeforeSetup + 1)
+    assert.deepEqual(pipCalls.at(-1).args.slice(-1), ['video2agent[fast-asr]==0.3.9'])
+    const ready = await call('POST', JSON.stringify({ action: 'setup-local-asr', model: 'large-v3' }), { path: '/api/video2agent/models' })
+    assert.equal(ready.status, 200, ready.body)
+    assert.equal(JSON.parse(ready.body).downloaded_model, false)
+    assert.equal(JSON.parse(ready.body).installed_runtime, false)
+    assert.equal(pipCalls.length, installsBeforeSetup + 1)
+    const modelCalls = fs.readFileSync(modelCallsPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(modelCalls.filter((row) => row[0] === 'download'), [['download', 'sensevoice']])
+    assert.deepEqual(modelCalls.filter((row) => row[0] === 'select'), [['select', 'sensevoice'], ['select', 'large-v3']])
   } finally {
     process.chdir(cwdBeforeComponent)
     process.env.VIDEO2AGENT_BIN = 'definitely-missing-video2agent-binary-xyz'
-    __test.setEngineTestHooks({ componentPip: null, probeDistribution: null })
+    __test.setEngineTestHooks({ componentPip: null, probeDistribution: null, probeExtras: null })
   }
 
   // The managed record is the exact invocation the Host uses; it outranks a

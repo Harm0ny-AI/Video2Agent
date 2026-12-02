@@ -14,8 +14,11 @@ import math
 import os
 import random
 import re
+import shutil
+import stat
 import tempfile
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -83,30 +86,23 @@ _BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _AUTOMATION_ARGS = ["--disable-blink-features=AutomationControlled"]
 
 
-def _launch(playwright, *, headless: bool = True, offscreen: bool = False):
-    """Prefer the user's installed Chrome/Edge; fall back to bundled Chromium.
-
-    Login uses a visible window: Douyin can answer a datacenter/automated IP with
-    a slider verification, which only a person can pass. Everything else stays
-    headless because it is background work.
-    """
+def _launch_options(*, headless: bool, offscreen: bool) -> dict[str, Any]:
     args = list(_AUTOMATION_ARGS)
     if offscreen:
         # A real window (Douyin treats headless differently) placed far off-screen:
         # still a normal Chrome renderer, but no window covers the user's work.
         args += ["--window-position=-32000,-32000", "--window-size=1100,820"]
+    return {"headless": headless, "args": args, "ignore_default_args": ["--enable-automation"]}
+
+
+def _launch(playwright, *, headless: bool = True, offscreen: bool = False):
+    """Prefer the user's installed Chrome/Edge; fall back to bundled Chromium."""
     last: Exception | None = None
     for channel in ("chrome", "msedge", None):
         try:
-            # Playwright adds --enable-automation by default; drop that flag for
-            # the user's real Chrome/Edge. We still do not bypass any challenge.
-            launch_args = {
-                "headless": headless,
-                "args": list(args),
-                "ignore_default_args": ["--enable-automation"],
-            }
-            if channel:
-                return playwright.chromium.launch(channel=channel, **launch_args)
+            launch_args = _launch_options(headless=headless, offscreen=offscreen)
+            if channel is not None:
+                launch_args["channel"] = channel
             return playwright.chromium.launch(**launch_args)
         except Exception as exc:  # noqa: BLE001 - try the next channel
             last = exc
@@ -115,6 +111,57 @@ def _launch(playwright, *, headless: bool = True, offscreen: bool = False):
         "没有可用的 Chrome/Edge/Chromium",
         "安装 Chrome 或 Edge，或运行 playwright install chromium 后重试。",
     ) from last
+
+
+_ORIGINAL_LAUNCH = _launch
+
+
+def _profile_dir_for_store(cookie_path: str | Path) -> Path:
+    store = Path(cookie_path)
+    parent = store.expanduser().resolve().parent
+    if store.parent.name == "cookies":
+        return parent.parent / "browser-profiles" / "douyin"
+    return parent / "douyin-profile"
+
+
+def persistent_profile_dir(cookie_path: str | Path | None) -> Path | None:
+    """Locate the Douyin browser data alongside its cookie store."""
+    if cookie_path is None or os.environ.get("VIDEO2AGENT_DISABLE_PERSISTENT_PROFILE") == "1":
+        return None
+    return _profile_dir_for_store(cookie_path)
+
+
+def _is_plain_profile_dir(path: Path) -> bool:
+    home = Path.home().resolve()
+    if (path.name not in {"douyin", "douyin-profile"} or path == home or path in home.parents
+            or path.resolve() != path):
+        return False
+    for component in (path.parent, path):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+    return True
+
+
+def clear_persistent_profile(cookie_path: str | Path) -> bool:
+    """Best-effort removal of isolated browser data after explicit sign-out."""
+    try:
+        # Sign-out also clears data from runs before persistence was disabled.
+        path = _profile_dir_for_store(cookie_path)
+        store = Path(cookie_path).expanduser()
+        expected_parent = store.parent.resolve()
+        if Path(cookie_path).parent.name == "cookies":
+            expected_parent = store.parent.parent.resolve() / "browser-profiles"
+        if path.parent == expected_parent and _is_plain_profile_dir(path):
+            shutil.rmtree(path)
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
 
 
 def sec_uid_of(value: str) -> str:
@@ -205,6 +252,72 @@ def _read_netscape(path: Path) -> list[dict[str, Any]]:
     return cookies
 
 
+def _cookie_key(cookie: dict[str, Any]) -> tuple[str, str, str]:
+    return cookie["domain"], cookie.get("path") or "/", cookie["name"]
+
+
+def _sync_browser_cookies(context, cookie_path: str | Path | None, *, persistent: bool) -> None:
+    if cookie_path is None:
+        return
+    cookies = _read_netscape(Path(cookie_path).expanduser())
+    if cookies and persistent:
+        # Import missing cookies, but keep browser-issued tokens fresher than the file.
+        existing = {_cookie_key(cookie) for cookie in context.cookies()}
+        cookies = [cookie for cookie in cookies
+                   if cookie["name"] in _LOGIN_COOKIES or _cookie_key(cookie) not in existing]
+    if cookies:
+        context.add_cookies([dict(cookie, expires=cookie["expires"] or -1) for cookie in cookies])
+
+
+@contextmanager
+def _browser_context(playwright, *, cookie_path=None, headless=True, offscreen=False,
+                     viewport=None, user_agent=None):
+    options: dict[str, Any] = {"locale": "zh-CN"}
+    if viewport is not None:
+        options["viewport"] = viewport
+    if user_agent is not None:
+        options["user_agent"] = user_agent
+
+    context = None
+    if _launch is _ORIGINAL_LAUNCH:
+        try:
+            profile_dir = persistent_profile_dir(cookie_path)
+            if profile_dir is not None and _is_plain_profile_dir(profile_dir):
+                launch = getattr(playwright.chromium, "launch_persistent_context", None)
+                if callable(launch):
+                    for channel in ("chrome", "msedge", None):
+                        try:
+                            context = launch(
+                                str(profile_dir), channel=channel, **options,
+                                **_launch_options(headless=headless, offscreen=offscreen),
+                            )
+                            break
+                        except Exception:  # Another browser may hold the profile lock.
+                            continue
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            pass  # Older Playwright or an unavailable profile path.
+
+    if context is not None:
+        try:
+            _sync_browser_cookies(context, cookie_path, persistent=True)
+            yield context
+        finally:
+            context.close()
+        return
+
+    browser = _launch(playwright, headless=headless, offscreen=offscreen)
+    try:
+        context = browser.new_context(**options)
+        try:
+            _sync_browser_cookies(context, cookie_path, persistent=False)
+            yield context
+        finally:
+            with suppress(Exception):
+                context.close()
+    finally:
+        browser.close()
+
+
 def _write_netscape(cookies: list[dict[str, Any]], path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# Netscape HTTP Cookie File", "# Generated by Video2Agent (Douyin browser login)", ""]
@@ -233,16 +346,13 @@ def _write_netscape(cookies: list[dict[str, Any]], path: Path) -> Path:
 
 
 def _save_search_cookies(store: Path, original: list[dict[str, Any]], cookies: list[dict[str, Any]]) -> None:
-    def key(cookie: dict[str, Any]) -> tuple[str, str, str]:
-        return cookie["domain"], cookie.get("path") or "/", cookie["name"]
-
     def state(cookie: dict[str, Any]) -> tuple[str, float, bool, bool]:
         return (cookie["value"], max(0, int(cookie.get("expires") or 0)),
                 bool(cookie.get("secure")), bool(cookie.get("httpOnly")))
 
     # Leave cookies that the browser did not change as they are on disk.
-    previous = {key(cookie): state(cookie) for cookie in original}
-    merged = {key(cookie): cookie for cookie in _read_netscape(store)}
+    previous = {_cookie_key(cookie): state(cookie) for cookie in original}
+    merged = {_cookie_key(cookie): cookie for cookie in _read_netscape(store)}
     current = {entry: state(cookie) for entry, cookie in merged.items()}
     if ({entry: value for entry, value in previous.items() if entry[2] in _LOGIN_COOKIES}
             != {entry: value for entry, value in current.items() if entry[2] in _LOGIN_COOKIES}):
@@ -250,7 +360,7 @@ def _save_search_cookies(store: Path, original: list[dict[str, Any]], cookies: l
     changed = False
     for cookie in cookies:
         domain = cookie["domain"].lstrip(".").lower()
-        entry = key(cookie)
+        entry = _cookie_key(cookie)
         if (cookie.get("value") and (domain == "douyin.com" or domain.endswith(".douyin.com"))
                 and current.get(entry) == previous.get(entry) and current.get(entry) != state(cookie)):
             merged[entry] = cookie
@@ -579,57 +689,47 @@ def search_videos(query: str, *, cookie_path: str | Path | None = None,
                     found.append(candidate)
         return found
 
-    with sync_playwright() as playwright:
-        browser_instance = _launch(playwright, headless=False)
-        try:
-            context = browser_instance.new_context(
-                viewport={"width": 1280, "height": 900}, locale="zh-CN",
-            )
-            cookies = _read_netscape(store)
-            if cookies:
-                context.add_cookies([{
-                    "name": c["name"], "value": c["value"], "domain": c["domain"],
-                    "path": c["path"], "expires": c["expires"] or -1, "secure": c["secure"],
-                    "httpOnly": c["httpOnly"],
-                } for c in cookies])
-            page = context.new_page()
-            # Read response bodies only after the page has finished receiving them.
-            page.on("requestfinished", queue_response)
-            # Use the main Douyin search route. Do not start from /jingxuan:
-            # that is the "抖音精选" PC shell, not the main-site search the user asked for.
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(wait_ms + random.randint(0, 700))
-            candidates = collect()
-            if not candidates:
-                verifying, cards, _ = _search_dom(page, time.monotonic() + 0.5)
-                if not verify_seen and verifying is False:
-                    return cards[:max(1, int(limit))]
-                if not verify_seen and verifying is None:
-                    raise Video2AgentError("E_DOUYIN_SEARCH", "抖音搜索页面没有加载完成", "稍后重新发起搜索。")
-                # Hand the verification to the user in a normal, visible window.
-                # No click, drag, OCR or solver code is used here.
-                try:
-                    page.bring_to_front()
-                    cdp = context.new_cdp_session(page)
-                    window = cdp.send("Browser.getWindowForTarget")
-                    cdp.send("Browser.setWindowBounds", {
-                        "windowId": window.get("windowId"),
-                        "bounds": {"left": 120, "top": 90, "width": 1200, "height": 900, "windowState": "normal"},
-                    })
-                except Exception:
-                    pass
-                def probe(deadline: float) -> tuple[bool | None, list[dict[str, Any]], bool]:
-                    verifying, cards, empty = _search_dom(page, deadline)
-                    return verifying, cards, empty or api_empty
+    cookies = _read_netscape(store)
+    with (
+        sync_playwright() as playwright,
+        _browser_context(playwright, cookie_path=store, headless=False, viewport={"width": 1280, "height": 900}) as context,
+    ):
+        page = context.new_page()
+        # Read response bodies only after the page has finished receiving them.
+        page.on("requestfinished", queue_response)
+        # Use the main Douyin search route. Do not start from /jingxuan:
+        # that is the "抖音精选" PC shell, not the main-site search the user asked for.
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(wait_ms + random.randint(0, 700))
+        candidates = collect()
+        if not candidates:
+            verifying, cards, _ = _search_dom(page, time.monotonic() + 0.5)
+            if not verify_seen and verifying is False:
+                return cards[:max(1, int(limit))]
+            if not verify_seen and verifying is None:
+                raise Video2AgentError("E_DOUYIN_SEARCH", "抖音搜索页面没有加载完成", "稍后重新发起搜索。")
+            # Hand the verification to the user in a normal, visible window.
+            # No click, drag, OCR or solver code is used here.
+            try:
+                page.bring_to_front()
+                cdp = context.new_cdp_session(page)
+                window = cdp.send("Browser.getWindowForTarget")
+                cdp.send("Browser.setWindowBounds", {
+                    "windowId": window.get("windowId"),
+                    "bounds": {"left": 120, "top": 90, "width": 1200, "height": 900, "windowState": "normal"},
+                })
+            except Exception:
+                pass
+            def probe(deadline: float) -> tuple[bool | None, list[dict[str, Any]], bool]:
+                verifying, cards, empty = _search_dom(page, deadline)
+                return verifying, cards, empty or api_empty
 
-                candidates = _wait_for_handoff(
-                    page, collect, probe, verify_timeout_s, challenge_visible=bool(verifying),
-                )
-                verify_seen = True
-            if verify_seen:
-                _save_search_cookies(store, cookies, context.cookies())
-        finally:
-            browser_instance.close()
+            candidates = _wait_for_handoff(
+                page, collect, probe, verify_timeout_s, challenge_visible=bool(verifying),
+            )
+            verify_seen = True
+        if verify_seen:
+            _save_search_cookies(store, cookies, context.cookies())
     return candidates[:max(1, int(limit))]
 
 
@@ -935,38 +1035,26 @@ def profile(sec_uid_or_url: str, *, cookie_path: str | Path | None = None,
     url, is_self = _profile_target(sec_uid_or_url)
     expected_sec = "" if is_self else sec_uid_of(url)
     sync_playwright = _playwright()
-    with sync_playwright() as playwright:
-        browser = _launch(playwright)
+    with (
+        sync_playwright() as playwright,
+        _browser_context(playwright, cookie_path=cookie_path, viewport={"width": 1280, "height": 900}) as context,
+    ):
+        logged_in = any(
+            c.get("name") in _LOGIN_COOKIES for c in context.cookies()
+        )
+        page = context.new_page()
         try:
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 900}, locale="zh-CN",
+            result = _load_profile_page(
+                page, url, expected_sec=expected_sec, is_self=is_self,
+                timeout_s=max(0.5, float(wait_ms) / 1000.0),
+                logged_in=logged_in,
             )
-            store = Path(cookie_path) if cookie_path else None
-            if store and store.is_file():
-                cookies = _read_netscape(store)
-                if cookies:
-                    context.add_cookies([{
-                        "name": c["name"], "value": c["value"], "domain": c["domain"],
-                        "path": c["path"], "expires": c["expires"] or -1, "secure": c["secure"],
-                    } for c in cookies])
-            logged_in = any(
-                c.get("name") in _LOGIN_COOKIES for c in context.cookies()
-            )
-            page = context.new_page()
-            try:
-                result = _load_profile_page(
-                    page, url, expected_sec=expected_sec, is_self=is_self,
-                    timeout_s=max(0.5, float(wait_ms) / 1000.0),
-                    logged_in=logged_in,
-                )
-                return _validate_profile(result, is_self=is_self)
-            finally:
-                try:
-                    page.close()
-                except Exception:
-                    pass
+            return _validate_profile(result, is_self=is_self)
         finally:
-            browser.close()
+            try:
+                page.close()
+            except Exception:
+                pass
 
 
 def _profile_error_row(input_value: str, sec_uid: str, exc: Exception) -> dict[str, Any]:
@@ -999,7 +1087,8 @@ def _profile_entry_timeout(value: Any) -> float:
     return max(0.05, min(_MAX_PROFILE_ENTRY_TIMEOUT_S, timeout))
 
 
-def profiles(urls: Any, *, entry_timeout_s: float = 12.0,
+def profiles(urls: Any, *, cookie_path: str | Path | None = None,
+             entry_timeout_s: float = 12.0,
              api_grace_s: float = _PROFILE_API_GRACE_S) -> dict[str, Any]:
     """Read 1-10 public Douyin homepages in one browser/context.
 
@@ -1031,49 +1120,39 @@ def profiles(urls: Any, *, entry_timeout_s: float = 12.0,
 
     if plan:
         sync_playwright = _playwright()
-        with sync_playwright() as playwright:
-            browser = _launch(playwright)
+        with (
+            sync_playwright() as playwright,
+            _browser_context(playwright, cookie_path=cookie_path, viewport={"width": 1280, "height": 900}) as context,
+        ):
             try:
-                context = browser.new_context(
-                    viewport={"width": 1280, "height": 900}, locale="zh-CN",
+                logged_in = any(
+                    c.get("name") in _LOGIN_COOKIES for c in context.cookies()
                 )
+            except Exception:
+                logged_in = False
+            for index, raw, sec, url in plan:
+                page = None
                 try:
-                    try:
-                        logged_in = any(
-                            c.get("name") in _LOGIN_COOKIES for c in context.cookies()
-                        )
-                    except Exception:
-                        logged_in = False
-                    for index, raw, sec, url in plan:
-                        page = None
-                        try:
-                            page = context.new_page()
-                            result = _load_profile_page(
-                                page, url, expected_sec=sec, is_self=False,
-                                timeout_s=timeout, logged_in=logged_in,
-                                api_grace_s=api_grace_s,
-                            )
-                            result = _validate_profile(result, is_self=False)
-                            row = {"input": raw, "sec_uid": sec, "url": url, "ok": True}
-                            row.update(result)
-                            rows[index] = row
-                        except Video2AgentError as exc:
-                            rows[index] = _profile_error_row(raw, sec, exc)
-                        except Exception as exc:  # noqa: BLE001 - one page must not abort the batch
-                            rows[index] = _profile_error_row(raw, sec, exc)
-                        finally:
-                            if page is not None:
-                                try:
-                                    page.close()
-                                except Exception:
-                                    pass
+                    page = context.new_page()
+                    result = _load_profile_page(
+                        page, url, expected_sec=sec, is_self=False,
+                        timeout_s=timeout, logged_in=logged_in,
+                        api_grace_s=api_grace_s,
+                    )
+                    result = _validate_profile(result, is_self=False)
+                    row = {"input": raw, "sec_uid": sec, "url": url, "ok": True}
+                    row.update(result)
+                    rows[index] = row
+                except Video2AgentError as exc:
+                    rows[index] = _profile_error_row(raw, sec, exc)
+                except Exception as exc:  # noqa: BLE001 - one page must not abort the batch
+                    rows[index] = _profile_error_row(raw, sec, exc)
                 finally:
-                    try:
-                        context.close()
-                    except Exception:
-                        pass
-            finally:
-                browser.close()
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
 
     results = [row for row in rows if row is not None]
     succeeded = sum(1 for row in results if row.get("ok"))
@@ -1268,101 +1347,99 @@ def _qr_login_attempt(store: Path, qr: Path, *, deadline: float, mode: str,
                       write_stage: Any, log: Any = None) -> dict[str, Any]:
     """One login attempt. mode = headless | offscreen | visible."""
     sync_playwright = _playwright()
-    with sync_playwright() as playwright:
-        browser = _launch(playwright, headless=(mode == "headless"), offscreen=(mode == "offscreen"))
-        try:
-            context = browser.new_context(
-                viewport={"width": 1100, "height": 820}, locale="zh-CN",
-                user_agent=_BROWSER_UA,
-            )
-            page = context.new_page()
+    with (
+        sync_playwright() as playwright,
+        _browser_context(
+            playwright, cookie_path=store, headless=(mode == "headless"), offscreen=(mode == "offscreen"),
+            viewport={"width": 1100, "height": 820}, user_agent=_BROWSER_UA,
+        ) as context,
+    ):
+        page = context.new_page()
 
-            def open_login() -> bool:
+        def open_login() -> bool:
+            try:
+                page.get_by_text("登录", exact=True).first.click(timeout=_remaining_ms(deadline, 4000))
+            except Exception:  # noqa: BLE001 - the modal may already be open
+                return False
+            return True
+
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=_remaining_ms(deadline, 45000))
+        page.wait_for_timeout(_remaining_ms(deadline, 2000))
+        if time.monotonic() < deadline:
+            open_login()
+        page.wait_for_timeout(_remaining_ms(deadline, 1500))
+        qr_sig = ""
+        qr_since = 0.0
+        last_click = 0.0
+        last_diag = time.monotonic() - 5
+        verification_seen = False
+        while time.monotonic() < deadline:
+            cookies = context.cookies()
+            if any(c.get("name") in _LOGIN_COOKIES for c in cookies):
+                _write_netscape(cookies, store)
+                write_stage("done")
+                if log is not None:
+                    log("login cookie detected, saved %d cookies" % len(cookies))
+                return {"ok": True, "platform": "douyin", "cookie_path": str(store),
+                        "qr_path": str(qr), "cookies": len(cookies)}
+            text = _page_text(page, timeout_ms=_remaining_ms(deadline, 500))
+            if log is not None and time.monotonic() - last_diag >= 5:
+                last_diag = time.monotonic()
                 try:
-                    page.get_by_text("登录", exact=True).first.click(timeout=_remaining_ms(deadline, 4000))
-                except Exception:  # noqa: BLE001 - the modal may already be open
-                    return False
-                return True
-
-            page.goto(HOME_URL, wait_until="domcontentloaded", timeout=_remaining_ms(deadline, 45000))
-            page.wait_for_timeout(_remaining_ms(deadline, 2000))
-            if time.monotonic() < deadline:
-                open_login()
-            page.wait_for_timeout(_remaining_ms(deadline, 1500))
-            qr_sig = ""
-            qr_since = 0.0
-            last_click = 0.0
-            last_diag = time.monotonic() - 5
-            verification_seen = False
-            while time.monotonic() < deadline:
-                cookies = context.cookies()
-                if any(c.get("name") in _LOGIN_COOKIES for c in cookies):
-                    _write_netscape(cookies, store)
-                    write_stage("done")
-                    if log is not None:
-                        log("login cookie detected, saved %d cookies" % len(cookies))
-                    return {"ok": True, "platform": "douyin", "cookie_path": str(store),
-                            "qr_path": str(qr), "cookies": len(cookies)}
-                text = _page_text(page, timeout_ms=_remaining_ms(deadline, 500))
-                if log is not None and time.monotonic() - last_diag >= 5:
-                    last_diag = time.monotonic()
-                    try:
-                        url = str(page.url)[:120]
-                    except Exception:  # noqa: BLE001
-                        url = ""
-                    names = sorted({str(c.get("name")) for c in cookies})[:12]
-                    login_names = [str(c.get("name")) for c in cookies if str(c.get("name")) in _LOGIN_COOKIES]
-                    log("diag mode=%s url=%s cookies=%d login=%s %s" % (
-                        mode, url, len(cookies), ",".join(login_names) or "-", ",".join(names)))
-                if time.monotonic() >= deadline:
-                    break
-                verifying = _is_verification(page, text, deadline)
-                if time.monotonic() >= deadline:
-                    break
-                if verifying:
-                    verification_seen = True
-                    qr_sig = ""
-                    write_stage("verifying")
-                    page.wait_for_timeout(_remaining_ms(deadline, 2000))
-                    continue
-                sig = _qr_signature(page, deadline)
-                if verification_seen and sig is None:
-                    verification_seen = not open_login()
-                elif sig and sig != qr_sig:
-                    verification_seen = False
-                    # A new QR appeared (first time or Douyin rotated it after expiry):
-                    # screenshot once, never on every tick.
-                    if _capture_qr(page, qr, deadline):
-                        qr_sig = sig
-                        qr_since = time.monotonic()
-                        write_stage("qr")
-                        if log is not None:
-                            log("qr captured (%s)" % sig[:24])
-                elif sig and qr_sig:
-                    if any(k in text for k in ("扫描成功", "扫码成功", "请在手机", "请在手机端确认")):
-                        write_stage("scanned")
-                    elif any(k in text for k in ("已失效", "已过期", "二维码失效", "点击刷新")):
-                        write_stage("expired")
-                        if time.monotonic() - qr_since > 12 and time.monotonic() - last_click > 5:
-                            last_click = time.monotonic()
-                            _click_qr_refresh(page, deadline)
-                            if log is not None:
-                                log("qr expired, clicked refresh")
-                        if time.monotonic() - qr_since > 120:
-                            raise Video2AgentError(
-                                "E_DOUYIN_QR_EXPIRED",
-                                "抖音登录二维码已失效且无法自动刷新",
-                                "重新点一次扫码登录即可。",
-                            )
+                    url = str(page.url)[:120]
+                except Exception:  # noqa: BLE001
+                    url = ""
+                names = sorted({str(c.get("name")) for c in cookies})[:12]
+                login_names = [str(c.get("name")) for c in cookies if str(c.get("name")) in _LOGIN_COOKIES]
+                log("diag mode=%s url=%s cookies=%d login=%s %s" % (
+                    mode, url, len(cookies), ",".join(login_names) or "-", ",".join(names)))
+            if time.monotonic() >= deadline:
+                break
+            verifying = _is_verification(page, text, deadline)
+            if time.monotonic() >= deadline:
+                break
+            if verifying:
+                verification_seen = True
+                qr_sig = ""
+                write_stage("verifying")
                 page.wait_for_timeout(_remaining_ms(deadline, 2000))
-            write_stage("timeout")
-            raise Video2AgentError(
-                "E_DOUYIN_LOGIN",
-                "未在超时时间内检测到抖音登录完成",
-                "重新运行 login，用抖音 App 扫描 " + str(qr) + " 并确认。",
-            )
-        finally:
-            browser.close()
+                continue
+            sig = _qr_signature(page, deadline)
+            if verification_seen and sig is None:
+                verification_seen = not open_login()
+            elif sig and sig != qr_sig:
+                verification_seen = False
+                # A new QR appeared (first time or Douyin rotated it after expiry):
+                # screenshot once, never on every tick.
+                if _capture_qr(page, qr, deadline):
+                    qr_sig = sig
+                    qr_since = time.monotonic()
+                    write_stage("qr")
+                    if log is not None:
+                        log("qr captured (%s)" % sig[:24])
+            elif sig and qr_sig:
+                if any(k in text for k in ("扫描成功", "扫码成功", "请在手机", "请在手机端确认")):
+                    write_stage("scanned")
+                elif any(k in text for k in ("已失效", "已过期", "二维码失效", "点击刷新")):
+                    write_stage("expired")
+                    if time.monotonic() - qr_since > 12 and time.monotonic() - last_click > 5:
+                        last_click = time.monotonic()
+                        _click_qr_refresh(page, deadline)
+                        if log is not None:
+                            log("qr expired, clicked refresh")
+                    if time.monotonic() - qr_since > 120:
+                        raise Video2AgentError(
+                            "E_DOUYIN_QR_EXPIRED",
+                            "抖音登录二维码已失效且无法自动刷新",
+                            "重新点一次扫码登录即可。",
+                        )
+            page.wait_for_timeout(_remaining_ms(deadline, 2000))
+        write_stage("timeout")
+        raise Video2AgentError(
+            "E_DOUYIN_LOGIN",
+            "未在超时时间内检测到抖音登录完成",
+            "重新运行 login，用抖音 App 扫描 " + str(qr) + " 并确认。",
+        )
 
 def qr_login(cookie_path: str | Path, qr_path: str | Path, *, timeout: float = 180.0,
              headless: bool = True, status_path: str | Path | None = None,
@@ -1500,103 +1577,93 @@ def user_videos(profile: str, *, tab: str = "works", limit: int = 20,
     url, is_self = _profile_target(profile)
     tab_name = _tab_kind(tab)
     sync_playwright = _playwright()
-    with sync_playwright() as playwright:
-        browser = _launch(playwright)
-        try:
-            context = browser.new_context(viewport={"width": 1280, "height": 900}, locale="zh-CN")
-            store = Path(cookie_path) if cookie_path else None
-            if store and store.is_file():
-                cookies = _read_netscape(store)
-                if cookies:
-                    context.add_cookies([{
-                        "name": c["name"], "value": c["value"], "domain": c["domain"],
-                        "path": c["path"], "expires": c["expires"] or -1, "secure": c["secure"],
-                    } for c in cookies])
-            logged_in = any(c.get("name") in _LOGIN_COOKIES for c in context.cookies())
-            if is_self and not logged_in:
-                raise Video2AgentError(
-                    "E_DOUYIN_LOGIN",
-                    "读取“我的作品/喜欢/收藏”需要登录",
-                    "请打开设置页（video2agent ui）登录抖音后重试。",
-                )
-            page = context.new_page()
-            api_meta: dict[str, dict[str, Any]] = {}
+    with (
+        sync_playwright() as playwright,
+        _browser_context(playwright, cookie_path=cookie_path, viewport={"width": 1280, "height": 900}) as context,
+    ):
+        logged_in = any(c.get("name") in _LOGIN_COOKIES for c in context.cookies())
+        if is_self and not logged_in:
+            raise Video2AgentError(
+                "E_DOUYIN_LOGIN",
+                "读取“我的作品/喜欢/收藏”需要登录",
+                "请打开设置页（video2agent ui）登录抖音后重试。",
+            )
+        page = context.new_page()
+        api_meta: dict[str, dict[str, Any]] = {}
 
-            def capture_post(response: Any) -> None:
-                if "/aweme/v1/web/aweme/post/" not in str(response.url):
-                    return
-                try:
-                    payload = response.json()
-                except Exception:
-                    return
-                items = payload.get("aweme_list") if isinstance(payload, dict) else None
-                if not items and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-                    items = payload["data"].get("aweme_list")
-                for item in items or []:
-                    if not isinstance(item, dict):
-                        continue
-                    aweme_id = str(item.get("aweme_id") or "")
-                    created = item.get("create_time")
-                    if aweme_id and isinstance(created, (int, float)):
-                        api_meta[aweme_id] = {"create_time": created}
+        def capture_post(response: Any) -> None:
+            if "/aweme/v1/web/aweme/post/" not in str(response.url):
+                return
+            try:
+                payload = response.json()
+            except Exception:
+                return
+            items = payload.get("aweme_list") if isinstance(payload, dict) else None
+            if not items and isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                items = payload["data"].get("aweme_list")
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                aweme_id = str(item.get("aweme_id") or "")
+                created = item.get("create_time")
+                if aweme_id and isinstance(created, (int, float)):
+                    api_meta[aweme_id] = {"create_time": created}
 
-            page.on("response", capture_post)
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(wait_ms)
-            # The data-e2e="user-*-tab" nodes are hidden panes, not the clickable
-            # headers: clicking one times out and a live read then returned the
-            # works pane as an empty list. Click the role=tab header and require
-            # it to become active; a failed switch is reported, never returned as
-            # an empty list.
-            tab_ready = True
-            label = _VIDEO_TAB_LABELS[tab_name]
-            if tab_name != "works":
-                try:
-                    page.get_by_role("tab", name=label).first.click(timeout=8000)
-                    page.wait_for_timeout(4500)
-                except Exception:  # noqa: BLE001 - report, do not fake a list
-                    tab_ready = False
-                if tab_ready:
-                    tab_ready = bool(page.evaluate(r"""(label) => {
-                      const tab = [...document.querySelectorAll('[role="tab"]')]
-                        .find(t => (t.innerText || '').trim().startsWith(label))
-                      return !!tab && (tab.getAttribute('aria-selected') === 'true' ||
-                        String(tab.className).includes('semi-tabs-tab-active'))
-                    }""", label))
-            selector = _VIDEO_TAB_LISTS[tab_name]
-            cards = _video_cards(page, selector)
-            collected = list(cards.get("cards") or [])
-            seen = {str(c.get("aweme_id") or "") for c in collected}
-            stagnant = 0
-            scrolls = 0
-            # The profile renders the first screen only. Douyin lazy-loads the
-            # rest on scroll, so stop at the requested limit or when two scrolls
-            # add nothing.
-            while len(collected) < max(1, int(limit)) and scrolls < 12:
-                if not _scroll_video_list(page, selector):
-                    stagnant += 1
-                page.wait_for_timeout(1400)
-                scrolls += 1
-                fresh = _video_cards(page, selector)
-                if fresh.get("listText"):
-                    cards["listText"] = fresh.get("listText")
-                added = 0
-                for card in fresh.get("cards") or []:
-                    aweme_id = str(card.get("aweme_id") or "")
-                    if aweme_id and aweme_id not in seen:
-                        seen.add(aweme_id)
-                        collected.append(card)
-                        added += 1
-                if added:
-                    stagnant = 0
-                else:
-                    stagnant += 1
-                    if stagnant >= 2:
-                        break
-            cards["cards"] = collected
-            cards["scrolls"] = scrolls
-        finally:
-            browser.close()
+        page.on("response", capture_post)
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(wait_ms)
+        # The data-e2e="user-*-tab" nodes are hidden panes, not the clickable
+        # headers: clicking one times out and a live read then returned the
+        # works pane as an empty list. Click the role=tab header and require
+        # it to become active; a failed switch is reported, never returned as
+        # an empty list.
+        tab_ready = True
+        label = _VIDEO_TAB_LABELS[tab_name]
+        if tab_name != "works":
+            try:
+                page.get_by_role("tab", name=label).first.click(timeout=8000)
+                page.wait_for_timeout(4500)
+            except Exception:  # noqa: BLE001 - report, do not fake a list
+                tab_ready = False
+            if tab_ready:
+                tab_ready = bool(page.evaluate(r"""(label) => {
+                  const tab = [...document.querySelectorAll('[role="tab"]')]
+                    .find(t => (t.innerText || '').trim().startsWith(label))
+                  return !!tab && (tab.getAttribute('aria-selected') === 'true' ||
+                    String(tab.className).includes('semi-tabs-tab-active'))
+                }""", label))
+        selector = _VIDEO_TAB_LISTS[tab_name]
+        cards = _video_cards(page, selector)
+        collected = list(cards.get("cards") or [])
+        seen = {str(c.get("aweme_id") or "") for c in collected}
+        stagnant = 0
+        scrolls = 0
+        # The profile renders the first screen only. Douyin lazy-loads the
+        # rest on scroll, so stop at the requested limit or when two scrolls
+        # add nothing.
+        while len(collected) < max(1, int(limit)) and scrolls < 12:
+            if not _scroll_video_list(page, selector):
+                stagnant += 1
+            page.wait_for_timeout(1400)
+            scrolls += 1
+            fresh = _video_cards(page, selector)
+            if fresh.get("listText"):
+                cards["listText"] = fresh.get("listText")
+            added = 0
+            for card in fresh.get("cards") or []:
+                aweme_id = str(card.get("aweme_id") or "")
+                if aweme_id and aweme_id not in seen:
+                    seen.add(aweme_id)
+                    collected.append(card)
+                    added += 1
+            if added:
+                stagnant = 0
+            else:
+                stagnant += 1
+                if stagnant >= 2:
+                    break
+        cards["cards"] = collected
+        cards["scrolls"] = scrolls
     cards_map = cards if isinstance(cards, dict) else {}
     videos = _normalize_video_cards(cards_map.get("cards") or [], limit)
     videos = _merge_video_dates(videos, api_meta)

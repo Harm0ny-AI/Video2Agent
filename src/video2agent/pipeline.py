@@ -20,7 +20,13 @@ from .config import ASR_SETTINGS_HINT, Config
 from .db import Database, has_local_media, media_lock_path, media_state
 from .errors import OcrFailed
 from .lazy import LazyModule, lazy_call
-from .links import canonical_video_url, extract_bvid, extract_ref, normalize_video_ref
+from .links import (
+    canonical_video_url,
+    canonical_youtube_playlist_url,
+    extract_bvid,
+    extract_ref,
+    normalize_video_ref,
+)
 from .net import assert_public_url
 from .text import (
     count_unit_matches,
@@ -39,7 +45,6 @@ from .text import (
     to_simplified,
     tokens_for_search,
     transcribe_with_faster_whisper,
-    whisper_cache_state,
 )
 from .util import (
     Video2AgentError,
@@ -60,6 +65,8 @@ from .util import (
 np = LazyModule("numpy")
 Image = LazyModule("PIL.Image")
 cloud = LazyModule("video2agent.cloud")
+community_context = LazyModule("video2agent.community")
+fast_asr = LazyModule("video2agent.fast_asr")
 local_models = LazyModule("video2agent.local_models")
 
 verify_caption_audio = lazy_call("video2agent.caption_verify", "verify_caption_audio")
@@ -1211,7 +1218,7 @@ def _analyze(
     if not index_only and not segments and info.get("has_audio"):
         try:
             cloud_ready = cloud.asr_ready(cfg)
-            runtime_available, asr_model = _local_asr_route(cfg)
+            runtime_available, asr_model = _local_asr_route(cfg) if not cloud_ready else (False, None)
             if not cloud_ready and asr_model is None:
                 raise Video2AgentError(
                     "E_ASR_NOT_CONFIGURED" if runtime_available else "E_ASR_MISSING",
@@ -1219,8 +1226,10 @@ def _analyze(
                     ASR_SETTINGS_HINT,
                 )
             audio = work_dir / "audio.wav"
-            step("transcribing", 0.16, "提取音频")
-            extract_audio(resolved["path"], audio, home=cfg.home)
+            audio_extracted = cloud_ready or not fast_asr.is_fast_asr_model(asr_model or "")
+            if audio_extracted:
+                step("transcribing", 0.16, "提取音频")
+                extract_audio(resolved["path"], audio, home=cfg.home)
             cloud_done = False
             if cloud_ready:
                 step("transcribing", 0.18, "云端语音识别")
@@ -1277,13 +1286,21 @@ def _analyze(
                     else:
                         warnings.append(_warn(exc.code, exc.message, remedy=exc.remedy))
                         asr_failure = exc
+                        _, asr_model = _local_asr_route(cfg)
             if not cloud_done and not cloud_empty and asr_model is not None:
-                preferred_asr = str(cfg.get("asr_model") or "small")
+                preferred_asr = str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL)
+                use_fast = fast_asr.is_fast_asr_model(asr_model)
                 if asr_model != preferred_asr:
-                    warnings.append(_warn(
-                        "ASR_MODEL_FALLBACK",
-                        f"所选模型 {preferred_asr} 尚未下载，已使用 {asr_model} 进行本地识别。",
-                    ))
+                    if use_fast != fast_asr.is_fast_asr_model(preferred_asr):
+                        warnings.append(_warn(
+                            "ASR_ENGINE_FALLBACK",
+                            f"所选本地语音识别暂不可用，已改用 {asr_model}。",
+                        ))
+                    else:
+                        warnings.append(_warn(
+                            "ASR_MODEL_FALLBACK",
+                            f"所选模型 {preferred_asr} 暂不可用，已使用 {asr_model} 进行本地识别。",
+                        ))
                 step("transcribing", 0.20, f"正在听语音 · {format_timecode(0, millis=False)}")
 
                 def _asr_progress(position_ms: int) -> None:
@@ -1291,23 +1308,32 @@ def _analyze(
                     step("transcribing", 0.20 + 0.08 * ratio, f"正在听语音 · {format_timecode(position_ms, millis=False)}", position_ms)
 
                 asr_started = time.perf_counter()
-                asr_segments, lang = transcribe_with_faster_whisper(
-                    audio,
-                    model_size=str(asr_model or "small"),
-                    device=str(cfg.get("asr_device") or "auto"),
-                    compute_type=str(cfg.get("asr_compute_type") or "int8"),
-                    language=asr_language,
-                    beam_size=int(cfg.get("asr_beam_size") or 1),
-                    word_timestamps=bool(cfg.get("asr_word_timestamps")),
-                    cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
-                    progress=_asr_progress,
-                    stage=lambda msg: step("transcribing", 0.18, msg),
-                    local_files_only=True,
-                )
+                def _asr_stage(message: str) -> None:
+                    step("transcribing", 0.18, message)
+
+                if use_fast:
+                    asr_segments, lang = fast_asr.transcribe_with_fast_asr(
+                        audio if audio_extracted else resolved["path"], home=cfg.home, model=asr_model,
+                        language=asr_language, progress=_asr_progress, stage=_asr_stage,
+                    )
+                else:
+                    asr_segments, lang = transcribe_with_faster_whisper(
+                        audio,
+                        model_size=asr_model,
+                        device=str(cfg.get("asr_device") or "auto"),
+                        compute_type=str(cfg.get("asr_compute_type") or "int8"),
+                        language=asr_language,
+                        beam_size=int(cfg.get("asr_beam_size") or 1),
+                        word_timestamps=bool(cfg.get("asr_word_timestamps")),
+                        cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
+                        progress=_asr_progress,
+                        stage=_asr_stage,
+                        local_files_only=True,
+                    )
                 asr_failure = None
                 asr_info = {
                     "ran": True,
-                    "model": str(asr_model or "small"),
+                    "model": asr_model,
                     "seconds": round(time.perf_counter() - asr_started, 1),
                     "segments": len(asr_segments),
                     "no_speech": not asr_segments,
@@ -1330,10 +1356,11 @@ def _analyze(
             # The extracted wav is 39MB for a 20-minute video and nothing reads it again
             # (measured: 83% of the derived directory). Keep it only when the transcript
             # failed, where a retry benefits from not re-extracting.
-            try:
-                Path(audio).unlink(missing_ok=True)
-            except OSError:
-                pass
+            if audio_extracted:
+                try:
+                    audio.unlink(missing_ok=True)
+                except OSError:
+                    pass
         except Video2AgentError as e:
             warnings.append(_warn(e.code, e.message, remedy=e.remedy))
             if asr_failure is None or e.code != "E_ASR_MISSING":
@@ -1750,16 +1777,7 @@ def _sample_times(duration_ms: int, scenes: list[dict[str, Any]], max_frames: in
 
 def _local_asr_route(cfg: Config) -> tuple[bool, str | None]:
     """Find a usable cached model, honoring the selected model first."""
-    if not local_models.asr_runtime_available():
-        return False, None
-    preferred = str(cfg.get("asr_model") or "small")
-    for model in dict.fromkeys((preferred, "small", "base", "tiny")):
-        try:
-            if whisper_cache_state(model).get("cached"):
-                return True, model
-        except OSError:
-            continue
-    return True, None
+    return local_models.cached_asr_route(cfg)
 
 
 def _asr_blocked_error(*, has_audio: bool, segments: list[dict[str, Any]],
@@ -2101,7 +2119,9 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
     }
 
 
-def resolve_info(cfg: Config, url: str) -> dict[str, Any]:
+def resolve_info(
+    cfg: Config, url: str, *, community: bool = False, playlist: bool = False, comment_limit: int = 10,
+) -> dict[str, Any]:
     ref = normalize_video_ref(url, timeout=8.0, allow_private=bool(cfg.get("allow_private_urls")))
     if ref is None:
         if re.search(r"(?:^|//)(?:[\w.-]+\.)?douyin\.com/|v\.douyin\.com/", str(url)):
@@ -2149,9 +2169,22 @@ def resolve_info(cfg: Config, url: str) -> dict[str, Any]:
         }
         if view_count is not None:
             result["view_count"] = view_count
+        chapters = community_context.extract_chapters({
+            "description": item.get("description"),
+            "duration": duration_ms / 1000 if duration_ms is not None else None,
+        })
+        if chapters:
+            result["chapters"] = chapters
         return result
     target = ref["url"]
     assert_public_url(target, allow_private=bool(cfg.get("allow_private_urls")))
+    if ref.get("input_kind") == "playlist":
+        listing = community_context.fetch_youtube_playlist(target, cfg)
+        return {
+            "ok": True, "kind": "playlist", "platform": "youtube", "url": target,
+            "playlist_id": ref["playlist_id"], "title": listing["title"],
+            "total": listing["total"], "parts": listing["entries"],
+        }
     meta = bilibili_view_metadata(ref, cfg) or fetch_metadata(target, cfg)
     duration_ms = int(round(float(meta.get("duration") or 0) * 1000)) or None
     cover = meta.get("thumbnail")
@@ -2192,6 +2225,35 @@ def resolve_info(cfg: Config, url: str) -> dict[str, Any]:
         view_count = (meta.get("stat") or {}).get("view")
     if view_count is not None:
         res["view_count"] = view_count
+    chapters = community_context.extract_chapters(meta)
+    if chapters:
+        res["chapters"] = chapters
+    if bvid:
+        parts = community_context.extract_bilibili_parts(meta, bvid)
+        if len(parts) > 1:
+            res["parts"] = parts
+            res["parts_count"] = len(meta["pages"])
+        collection = community_context.extract_bilibili_collection(meta)
+        if collection:
+            res["collection"] = collection
+
+    def attach(key: str, fetch: Callable, *args: Any, **kwargs: Any) -> None:
+        try:
+            res[key] = fetch(*args, **kwargs)
+        except Exception:
+            res.setdefault("warnings", []).append({"message": f"Could not load {key} for this video."})
+
+    if playlist and ref.get("playlist_id"):
+        attach("playlist", community_context.fetch_youtube_playlist, canonical_youtube_playlist_url(ref["playlist_id"]), cfg)
+    if community:
+        if platform_name == "youtube":
+            attach("comments", community_context.fetch_youtube_comments, target, cfg, limit=comment_limit)
+        elif bvid:
+            aid = meta.get("aid") or ref.get("av_id")
+            if aid:
+                attach("comments", community_context.fetch_bilibili_comments, aid, cfg, limit=comment_limit)
+            if meta.get("cid"):
+                attach("danmaku", community_context.fetch_bilibili_danmaku, meta["cid"], duration_ms=duration_ms)
     return res
 
 
@@ -4673,14 +4735,30 @@ def _existing_images(paths: list[str]) -> list[str]:
     return [p for p in paths if p and Path(p).exists()]
 
 
-def _crop_image(path: Path, crop: tuple[float, float, float, float] | None, scale: float) -> tuple[Path, dict[str, Any] | None]:
-    """Crop normalized x,y,w,h from a frame and optionally upscale it."""
+def _normalize_crop(crop: tuple[float, float, float, float] | str | None) -> tuple[float, float, float, float] | None:
     if not crop:
+        return None
+    if isinstance(crop, str):
+        parts = [p.strip() for p in crop.split(",")]
+        if len(parts) != 4:
+            raise Video2AgentError("E_ARGS", f"无效裁剪区域：{crop!r}", "请传归一化坐标 x,y,w,h（0 到 1）。")
+        try:
+            values = tuple(float(p) for p in parts)
+        except ValueError as exc:
+            raise Video2AgentError("E_ARGS", f"无效裁剪区域：{crop!r}", "请传归一化坐标 x,y,w,h（0 到 1）。") from exc
+        return values  # type: ignore[return-value]
+    return crop
+
+
+def _crop_image(path: Path, crop: tuple[float, float, float, float] | str | None, scale: float) -> tuple[Path, dict[str, Any] | None]:
+    """Crop normalized x,y,w,h from a frame and optionally upscale it."""
+    norm = _normalize_crop(crop)
+    if not norm:
         return path, None
     with Image.open(path) as im:
         im = im.convert("RGB")
         w, h = im.size
-        x, y, cw, ch = crop
+        x, y, cw, ch = norm
         left = max(0, min(w - 1, int(round(x * w))))
         top = max(0, min(h - 1, int(round(y * h))))
         right = max(left + 1, min(w, int(round((x + cw) * w))))

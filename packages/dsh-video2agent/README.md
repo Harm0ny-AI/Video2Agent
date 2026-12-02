@@ -23,7 +23,7 @@ dsh plugin --profile web add dsh-video2agent
 
 核心安装轻量，仅需 Python 3.11 或更高版本。首次处理音视频时，Video2Agent 会按需自动安装 FFmpeg。
 
-本机语音识别、画面文字识别和抖音登录所需的浏览器组件均为可选项。需要时可在插件设置中一键启用本机语音识别，或在 **「环境检查」** 中一键安装画面文字识别和浏览器组件。本机画面文字识别支持 Python 3.11 和 3.12。
+Windows 与 macOS 开箱即用系统内置画面识字，无需额外下载；本机语音识别（默认 SenseVoice ~230 MB，4 档可选）、高精度画面识字和抖音登录所需的浏览器组件均可按需开启。需要时可在插件设置中一步启用本机语音识别，或在 **「环境检查」** 中按需安装其他可选组件。
 
 - PyPI: <https://pypi.org/project/video2agent/>
 - npm: <https://www.npmjs.com/package/dsh-video2agent>

@@ -41,7 +41,7 @@ Call `video2agent` as a top-level tool; never shell out to the CLI. Use `run_cod
 | `evidence` | the frame at a timestamp + its OCR text + transcript | prove a moment; the normal image path |
 | `frames` | exact frames, dense window, sheet, shot candidates, OCR window | pixels the text cannot answer |
 | `perceive` | number-only map: cuts, per-cell motion, ranked moments, loop, capture quality — never images | motion/UI/animation questions |
-| `admin` | list/export/ocr-index/account/douyin/doctor | library, export, Bilibili/Douyin accounts |
+| `admin` | library, export, accounts, setup | explicit local speech setup uses `admin_action:"setup-local-asr"` |
 
 ## Workflow
 
@@ -70,13 +70,10 @@ timestamped transcript/OCR lines, keyframes, scene cuts, and coverage. Then:
 
 ### 3b. Short-video fast path
 
-For speech questions on a clip under ~6 min, skip `outline` and call `read`
-directly (~150–800 tokens vs ~1.4k + sheet). The 6k-char `read` cap fits ~8 min
-zh / ~6 min en; if `next_start_ms` appears, search with `find(scope:"library")`.
-Use `outline` (`detail:"digest"`) for structure, on-screen text, or visuals (9
-diverse keyframes in a 3×3 sheet + `visual_highlights`). On subtitled videos,
-search/read the transcript before scanning frames; if digest or transcript
-already answers clearly, answer directly without extra frames.
+For speech clips under ~6 min, call `read` first. If `next_start_ms` appears,
+search with `find(scope:"library")`. Use `outline(detail:"digest")` for structure,
+on-screen text, or visuals (3×3 sheet + `visual_highlights`). Answer directly
+when the transcript or digest suffices.
 
 ### 4. Look (evidence / frames)
 
@@ -94,15 +91,15 @@ colour, layout):
 
 ### 5. Motion (perceive)
 
-For animation, UI transitions, "what changed", "where does it move": `perceive`
-before frames. It returns cuts, per-cell motion, ranked `moments` (`t_ms` peak,
-`onset_ms` start, `cell`, `settles`), loop state, and capture quality (dropped/
-duplicate frames, flicker) as numbers.
+Use `perceive` before frames for motion and UI changes. It reports cuts, per-cell
+motion, ranked `moments` (peak `t_ms`, start `onset_ms`, `cell`, `settles`),
+loop state, and capture quality.
 
-- A video longer than 10 minutes needs a window: find the moment first (transcript/
-  search), then `start`/`end`; a bare call returns `E_WINDOW_REQUIRED`.
-- `brief:true` is the survey (~340 tokens, cuts + 4 moments); then call again
-  without it for the window you need (~850 tokens for 2.5 min).
+- Preview cuts and four moments with `brief:true`. For videos over 10 minutes,
+  locate the moment by transcript or search and pass `start`/`end`.
+- Pass `moments[].crop` to `frames(crop=...)` at the peak for visual evidence.
+  Use `roi` (normalized `x,y,w,h`) for finer motion around small UI controls.
+  Pass `compare_video_id` as the second video ID for a before/after diff.
 - `loop.found == false` means "not detected here", not "no loop". Never call a
   video static without `regions` and `coverage`.
 - Caption trust is measured: `overview` reports `metrics.caption_check` (audio
@@ -126,12 +123,16 @@ duplicate frames, flicker) as numbers.
   **seconds**; write `1234ms` or `HH:MM:SS.mmm` for milliseconds.
 - **Failures are answers.** On `{ok:false,error:{code,message,remedy}}`, report the
   code and remedy; never invent content or retry silently.
+- **Speech setup.** Answer with available evidence first. If missing speech recognition blocks the answer, offer local (private, SenseVoice ~229 MB) or cloud (no local download). After explicit consent, call `admin` with `admin_action:"setup-local-asr"` for local, or guide the user to Settings → Cloud. Skip setup for ready captions or silent videos. Get consent before installing or opening Settings.
 - **Text first, images second.** `transcript`/`search` answer most questions;
   every image costs tokens. Default `images:2`, use 0 or 1 when text suffices.
 - **A picture and its text come from the same frame** — trust `ocr_frame_ms`.
 - **Don't dump.** `read` is capped (default 6000 chars); `outline` is compact;
   use ranges and `next_start_ms`.
-- **Stay on visual tools for visual QA.** Do not call `admin` (`list`/`export`/`ocr-index`) or loop `read`/`find(scope:"library")` when a video has no transcript; use `outline(detail:"digest")` (not `overview`, which is metadata-only), `visual_highlights.inspect_at`, `frames(..., sheet:true)`, and `count:1` zoom. On long videos, if 2–3 full-range sheets (≤4 images total) show no sign of the target, conclude it is not shown rather than slicing endlessly.
+- **Visual QA.** Use `outline(detail:"digest")`, `visual_highlights.inspect_at`,
+  `frames(sheet:true)`, and `count:1` zoom. Skip admin and repeated text searches
+  on videos without a transcript. Stop after 2–3 full-range sheets (≤4 images)
+  if the target is absent.
 - **Do not call a tool for every video**: the transcript answers content;
   `perceive` is for temporal/UI questions.
 

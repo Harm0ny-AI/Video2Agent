@@ -30,14 +30,14 @@ Even when the user does not explicitly mention "video", if a question is best an
 - `video_search`: Full-text search across indexed transcripts, OCR, and metadata (supply 2–8 query variants in `queries` so ASR wording differences never cause false misses).
 - `video_evidence`: Fetch exact video frame(s) paired with transcript and OCR at the same timestamp (`at`, `start`/`end`, or `evidence_id`).
 - `video_frames`: Extract raw frames/crops (`mode="frames"`, always pass `sheet=true` for ranges/multi-`at`), visual shot candidates (`mode="candidates"`), or dense OCR (`mode="ocr"`).
-- `video_perceive`: Number-only shot cuts, motion peaks, loop detection, and capture-quality metrics (no images; videos >10 min require `start`/`end`).
+- `video_perceive`: Number-only shot cuts, motion peaks (with normalized `crop` boxes), loop detection, and capture-quality metrics (no images; videos >10 min require `start`/`end`); pass `roi="x,y,w,h"` for high-res inspection of small UI controls, or `compare_video_id` for before/after numerical diffs.
 - `video_account`: Check Bilibili/Douyin login status, show inline Bilibili login QR (`login_start` / `login_poll`), open Douyin browser login (`login`), and read Bilibili folders/favorites/history or Douyin works/likes/favorites.
 - `video_library`: List indexed videos, check jobs, disk stats, run environment `doctor`, or inspect `models_status` / `cloud_status`.
-- `video_settings`: Inspect or update non-secret preferences (`search_platform`, `douyin_search`, `cloud_asr`, `cloud_ocr`, `asr_model`, `cache_days`, `cache_limit_gb`), download/uninstall local Whisper models, clean expired cache, or launch the local Settings Web UI (`action="open_ui"`).
+- `video_settings`: Manage non-secret preferences, local speech models, and cache. After explicit consent, `action="setup_local_asr"` installs local speech recognition and downloads the chosen `model` in one step. Choices are `sensevoice` (default on a fresh install, ~229 MB), `parakeet-v3`, `whisper-turbo`, `firered-asr`, or a custom Whisper model. Use `action="open_ui"` to open Settings after consent.
 
 ## Standard Workflow
 
-1. **Discover / Preview** (optional): For keyword requests, call `video_discover(query, platform="auto")`. Pass `sort="views"` when asked for popular/top-played videos or `sort="recent"` for newest uploads (avoid fetching huge `limit=20` dumps repeatedly). Pass `url` to `video_discover` if the user wants title/duration before indexing.
+1. **Discover / Preview** (optional): For keyword requests, call `video_discover(query, platform="auto")`. Pass `sort="views"` for popular videos or `sort="recent"` for newest uploads. Pass `url` for metadata, chapters, Bilibili parts/collections, or YouTube playlist entries without downloading. For a video URL, set `community=true` for pinned/top comments and Bilibili danmaku highlights, or `playlist=true` to expand the playlist attached to a YouTube watch URL. Comments and danmaku reflect audience reactions.
 2. **Ingest**: Call `video_ingest(source)`. If `media_state="deferred"`, subtitles are ready and visual tools will fetch the original when needed. Pass `media="full"` to prepare the original and visual index up front. Poll `job_id` if the video stays `running`.
 3. **Read Text First**:
    - **Short-video fast path**: If `video_ingest` already returned `overview.transcript_preview_truncated == false`, the full transcript is already in `overview.transcript_preview` — answer directly without redundant `video_digest`/`video_read` calls unless you need visual frames.
@@ -45,11 +45,11 @@ Even when the user does not explicitly mention "video", if a question is best an
    - General / visual videos: `video_digest(video_id)` gives transcript/OCR highlights + a 3×3 contact sheet.
    - Keyword lookup: `video_search(query, queries=[...])`.
 4. **Verify Pixels On Demand**: Only call `video_evidence` or `video_frames(..., sheet=True)` for timestamps where reading charts, UI, code, or actions matters.
-5. **Motion / UI Recordings**: Call `video_perceive` before extracting dense frames.
+5. **Motion / UI Recordings**: Call `video_perceive` before extracting dense frames; pass `moments[].crop` straight into `video_frames(crop=...)`, use `roi` for tiny UI controls, and pass `compare_video_id` to verify before/after UI bug fixes numerically.
 
 ## Hard Rules
 
-- **Gentle setup follow-up.** When a tool returns a `setup_hint` for missing subtitles or speech recognition, unavailable OCR, or a signed-out Bilibili or Douyin account, answer first with what is available. End with one brief question asking whether the user wants you to open Settings (`video_settings(action="open_ui", section=...)`) to unlock the capability. Never open Settings or send an expiring login QR code in chat without the user's explicit permission.
+- **Gentle setup follow-up.** Answer first with what is available. When missing speech recognition blocks the answer, ask one brief question offering local (private, no API key, SenseVoice ~229 MB) or cloud (no local download). If the user explicitly chooses local, call `video_settings(action="setup_local_asr", model="sensevoice")` directly or pass their chosen model. If they choose cloud, call `video_settings(action="open_ui", section="cloud")`. Skip the offer when captions are ready or there is no speech. For OCR or account hints, offer to open the relevant Settings section. Get explicit permission before installing, opening Settings, or sending a login QR code.
 - **Cite exact timecodes (`HH:MM:SS`)** grounded in tool outputs; never invent timestamps or unseen slide details.
 - **Be honest about unread OCR**: if OCR is pending/partial/failed or captions mismatched, say so clearly rather than claiming text does not exist.
-- **Never ask for API keys in chat**: if the user wants to configure a SiliconFlow / OpenAI-compatible API key, install Playwright/OCR, or change advanced preferences, call `video_settings(action="open_ui")` to open the local `127.0.0.1` Settings Web UI (or instruct them to run `video2agent ui`).
+- **Keep API keys out of chat.** With the user's permission, open Settings for private entry or other setup.

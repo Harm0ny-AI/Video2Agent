@@ -115,6 +115,10 @@ def canonical_youtube_url(video_id: str) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def canonical_youtube_playlist_url(playlist_id: str) -> str:
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
 def _youtube_ref(raw: str, parsed) -> dict | None:
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
@@ -129,8 +133,19 @@ def _youtube_ref(raw: str, parsed) -> dict | None:
                 "input_kind": "shortlink",
             }
         return None
+    query = parse_qs(parsed.query or "")
+    playlist_id = (query.get("list") or [""])[0]
+    valid_playlist = re.fullmatch(r"[A-Za-z0-9_-]+", playlist_id)
+    if path.rstrip("/") == "/playlist" and valid_playlist:
+        return {
+            "kind": "youtube_playlist",
+            "platform": "youtube",
+            "playlist_id": playlist_id,
+            "url": canonical_youtube_playlist_url(playlist_id),
+            "input_kind": "playlist",
+        }
     if path == "/watch" or path.startswith("/watch/"):
-        v_vals = parse_qs(parsed.query or "").get("v") or []
+        v_vals = query.get("v") or []
         vid = str(v_vals[0]).strip() if v_vals else ""
         if _YT_ID_RE.fullmatch(vid):
             return {
@@ -139,6 +154,7 @@ def _youtube_ref(raw: str, parsed) -> dict | None:
                 "youtube_id": vid,
                 "url": canonical_youtube_url(vid),
                 "input_kind": "url",
+                **({"playlist_id": playlist_id} if valid_playlist else {}),
             }
         return None
     m = _YT_PATH_ID_RE.match(path)

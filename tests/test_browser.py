@@ -1,9 +1,12 @@
 import json
+import os
+import stat
 import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 from video2agent import browser
 from video2agent.util import Video2AgentError
@@ -101,6 +104,99 @@ class BrowserCookieStoreTests(unittest.TestCase):
         self.assertEqual(back[0]["name"], "sessionid")
         self.assertEqual(back[0]["value"], "abc123")
         self.assertEqual(back[0]["domain"], ".douyin.com")
+
+
+class BrowserPersistentProfileTests(unittest.TestCase):
+    def setUp(self):
+        promo = FIXTURES.parents[1] / ".promo"
+        promo.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="browser-profile-", dir=promo)).resolve()
+        self.store = self.root / "cookies" / "douyin-login.txt"
+        self.profile = self.root / "browser-profiles" / "douyin"
+        self.enterContext(patch.dict(os.environ, {"VIDEO2AGENT_DISABLE_PERSISTENT_PROFILE": "0"}))
+
+    def test_profile_path_stays_with_store_and_respects_opt_out(self):
+        self.assertEqual(browser.persistent_profile_dir(str(self.store)), self.profile)
+        self.assertEqual(browser.persistent_profile_dir(self.root / "custom.txt"), self.root / "douyin-profile")
+        self.assertIsNone(browser.persistent_profile_dir(None))
+        with patch.dict(os.environ, {"VIDEO2AGENT_DISABLE_PERSISTENT_PROFILE": "1"}):
+            self.assertIsNone(browser.persistent_profile_dir(self.store))
+
+    def test_migrates_cookies_and_preserves_newer_browser_tokens(self):
+        chromium = Mock()
+        context = chromium.launch_persistent_context.return_value
+        session = {"name": "sessionid", "value": "login", "domain": ".douyin.com", "httpOnly": True}
+        token = {"name": "msToken", "value": "old", "domain": ".douyin.com"}
+        browser._write_netscape([session, token], self.store)
+        context.cookies.side_effect = [[], [dict(token, value="new", path="/")]]
+        viewport = {"width": 1280, "height": 900}
+        for _ in range(2):
+            with browser._browser_context(SimpleNamespace(chromium=chromium), cookie_path=self.store,
+                                          headless=False, viewport=viewport) as active:
+                self.assertIs(active, context)
+        launch_call = call(str(self.profile), channel="chrome", headless=False, viewport=viewport,
+                           locale="zh-CN", ignore_default_args=["--enable-automation"],
+                           args=browser._AUTOMATION_ARGS)
+        self.assertEqual(chromium.launch_persistent_context.call_args_list, [launch_call, launch_call])
+        stored_cookies = [dict(cookie, expires=-1) for cookie in browser._read_netscape(self.store)]
+        self.assertEqual(context.add_cookies.call_args_list, [call(stored_cookies), call(stored_cookies[:1])])
+        self.assertEqual(context.close.call_count, 2)
+        chromium.launch.assert_not_called()
+
+    def test_profile_lock_falls_back_to_ephemeral_browser(self):
+        chromium = Mock()
+        chromium.launch_persistent_context.side_effect = OSError("profile in use")
+        ephemeral = chromium.launch.return_value
+        browser._write_netscape([{"name": "sessionid", "value": "login", "domain": ".douyin.com"}], self.store)
+        with browser._browser_context(SimpleNamespace(chromium=chromium), cookie_path=self.store) as active:
+            self.assertIs(active, ephemeral.new_context.return_value)
+        self.assertEqual([args.kwargs["channel"] for args in chromium.launch_persistent_context.call_args_list],
+                         ["chrome", "msedge", None])
+        ephemeral.new_context.assert_called_once_with(locale="zh-CN")
+        active.add_cookies.assert_called_once()
+        ephemeral.close.assert_called_once()
+
+    def test_cleanup_only_removes_douyin_profile_even_with_opt_out(self):
+        self.profile.mkdir(parents=True)
+        (self.profile / "state").touch()
+        other = self.profile.with_name("another-browser")
+        other.mkdir()
+        browser._write_netscape([], self.store)
+        with patch.dict(os.environ, {"VIDEO2AGENT_DISABLE_PERSISTENT_PROFILE": "1"}):
+            self.assertTrue(browser.clear_persistent_profile(self.store))
+        self.assertFalse(self.profile.exists())
+        self.assertTrue(other.is_dir())
+        self.assertTrue(self.store.is_file())
+        self.assertFalse(browser.clear_persistent_profile(self.store))
+
+    def test_cleanup_refuses_profile_symlink(self):
+        self.profile.parent.mkdir(parents=True)
+        target = self.root / "other"
+        target.mkdir()
+        marker = target / "keep"
+        marker.touch()
+        try:
+            self.profile.symlink_to(target, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("Directory symlinks are unavailable")
+        self.assertFalse(browser.clear_persistent_profile(self.store))
+        self.assertTrue(self.profile.is_symlink())
+        self.assertTrue(marker.is_file())
+
+    def test_cleanup_refuses_reparse_point_or_home(self):
+        self.profile.mkdir(parents=True)
+        lstat = Path.lstat
+
+        def reparse_parent(path):
+            if path == self.profile.parent:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with patch.object(Path, "lstat", reparse_parent):
+            self.assertFalse(browser.clear_persistent_profile(self.store))
+        with patch.object(Path, "home", return_value=self.profile):
+            self.assertFalse(browser.clear_persistent_profile(self.store))
+        self.assertTrue(self.profile.is_dir())
 
 
 class BrowserOptionalDependencyTests(unittest.TestCase):

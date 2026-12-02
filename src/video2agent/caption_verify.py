@@ -21,10 +21,10 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from . import cloud, local_models
+from . import cloud, fast_asr, local_models
 from .config import Config
 from .media import extract_audio_windows
-from .text import to_simplified, transcribe_with_faster_whisper, whisper_cache_state
+from .text import to_simplified, transcribe_with_faster_whisper
 from .util import Video2AgentError
 
 MIN_DURATION_MS = 60_000
@@ -147,25 +147,6 @@ def _caption_text(segments: list[dict[str, Any]], start: int, end: int) -> str:
     return " ".join(parts)
 
 
-def _cached_model(cfg: Config) -> str | None:
-    """Prefer the configured ASR model when cached; never load medium/large for 16s."""
-    allowed = {"tiny", "base", "small"}
-    preferred = str(cfg.get("asr_model") or "")
-    order: list[str] = []
-    if preferred in allowed:
-        order.append(preferred)
-    for model in ("tiny", "base", "small"):
-        if model not in order:
-            order.append(model)
-    for model in order:
-        try:
-            if whisper_cache_state(model).get("cached"):
-                return model
-        except Exception:  # noqa: BLE001 - cache inspection must never break ingest
-            continue
-    return None
-
-
 def _cloud_samples(
     video_path: str | Path, sample: Path, windows: list[tuple[int, int]], cfg: Config,
 ) -> tuple[list[dict[str, Any]], str | None, str | None]:
@@ -191,6 +172,70 @@ def _cloud_samples(
             )
         offset += window[1]
     return segments, detected, model
+
+
+def _fast_asr_samples(
+    video_path: str | Path, windows: list[tuple[int, int]], cfg: Config, model: str,
+) -> tuple[list[dict[str, Any]], str | None]:
+    segments = []
+    offset = 0
+    detected = None
+    for start, span in windows:
+        heard, language = fast_asr.transcribe_with_fast_asr(
+            video_path, home=cfg.home, model=model, start_ms=start, end_ms=start + span,
+        )
+        if heard:
+            detected = detected or language
+        segments.extend({
+            **segment,
+            "start_ms": segment["start_ms"] - start + offset,
+            "end_ms": segment["end_ms"] - start + offset,
+        } for segment in heard)
+        offset += span
+    return segments, detected
+
+
+def _recognition_samples(
+    video_path: str | Path, windows: list[tuple[int, int]], cfg: Config,
+    temp_dir: str | Path | None, result: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str | None] | None:
+    runtime, model = local_models.cached_asr_route(cfg)
+    if model and fast_asr.is_fast_asr_model(model):
+        result["model"] = model
+        try:
+            return _fast_asr_samples(video_path, windows, cfg, model)
+        except Exception:  # noqa: BLE001 - try other enabled recognition routes
+            result["reason"] = "asr_failed"
+            _, model = local_models.cached_asr_route(cfg, whisper_only=True)
+    if not model and not cloud.asr_ready(cfg):
+        if not result["reason"]:
+            result["reason"] = "no_cached_asr_model" if runtime else "asr_unavailable"
+        return None
+    sample = Path(temp_dir or Path(cfg.derived_dir) / "caption-check") / "caption_check.wav"
+    try:
+        if model:
+            result["model"] = model
+            try:
+                extract_audio_windows(video_path, sample, windows, audio_index=0, home=cfg.home)
+            except Exception as exc:  # noqa: BLE001
+                result.update(reason="audio_unavailable", detail=str(exc)[:160])
+                return None
+            return transcribe_with_faster_whisper(
+                sample,
+                model_size=model,
+                device=str(cfg.get("asr_device") or "auto"),
+                compute_type=str(cfg.get("asr_compute_type") or "int8"),
+                beam_size=1,
+                cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
+                local_files_only=True,
+            )
+        segments, detected, result["model"] = _cloud_samples(video_path, sample, windows, cfg)
+        return segments, detected
+    finally:
+        try:
+            sample.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _verify_caption_audio(
@@ -233,41 +278,15 @@ def _verify_caption_audio(
     if len(_compact(caption_all)) < MIN_TEXT_CHARS:
         result["reason"] = "caption_too_short"
         return result
-    runtime = local_models.asr_runtime_available()
-    model = _cached_model(cfg) if runtime else None
-    if not model and not cloud.asr_ready(cfg):
-        result["reason"] = "no_cached_asr_model" if runtime else "asr_unavailable"
-        return result
-    sample = Path(temp_dir or Path(cfg.derived_dir) / "caption-check") / "caption_check.wav"
     try:
-        if model:
-            result["model"] = model
-            try:
-                extract_audio_windows(video_path, sample, windows, audio_index=0, home=cfg.home)
-            except Exception as e:  # noqa: BLE001
-                result["reason"] = "audio_unavailable"
-                result["detail"] = str(e)[:160]
-                return result
-            asr_segments, detected = transcribe_with_faster_whisper(
-                sample,
-                model_size=model,
-                device=str(cfg.get("asr_device") or "auto"),
-                compute_type=str(cfg.get("asr_compute_type") or "int8"),
-                beam_size=1,
-                cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
-                local_files_only=True,
-            )
-        else:
-            asr_segments, detected, result["model"] = _cloud_samples(video_path, sample, windows, cfg)
+        recognized = _recognition_samples(video_path, windows, cfg, temp_dir, result)
     except Exception as e:  # noqa: BLE001 - do not turn a trust check into an ingest failure
         result["reason"] = "asr_failed"
         result["detail"] = str(e)[:160]
         return result
-    finally:
-        try:
-            sample.unlink(missing_ok=True)
-        except OSError:
-            pass
+    if recognized is None:
+        return result
+    asr_segments, detected = recognized
     asr_text = " ".join(str(segment.get("text") or "") for segment in asr_segments).strip()
     result["asr_sample"] = asr_text[:200]
     detected_base = _language_code(detected)

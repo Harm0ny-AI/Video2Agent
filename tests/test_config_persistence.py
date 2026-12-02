@@ -19,8 +19,10 @@ class ConfigPersistenceTest(unittest.TestCase):
     def test_save_is_atomic_and_readable(self):
         home = Path(tempfile.mkdtemp(prefix="vp-config-"))
         cfg = load_config(home)
+        self.assertEqual(cfg.get("asr_model"), "sensevoice")
         cfg.data["asr_model"] = "small"
         save_config(cfg)
         payload = json.loads((home / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(payload.get("asr_model"), "small")
+        self.assertEqual(load_config(home).get("asr_model"), "small")
         self.assertEqual(list(home.glob("config.json.tmp-*")), [])

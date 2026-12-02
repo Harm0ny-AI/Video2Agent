@@ -3,13 +3,23 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 from PIL import Image
 
+from video2agent.cli import main as cli_main
 from video2agent.config import Config
 from video2agent.db import Database
-from video2agent.perception import _compact_shots, _perceive_media, _require_window, perceive
+from video2agent.perception import (
+    _compact_shots,
+    _grid_to_crop,
+    _parse_roi,
+    _perceive_media,
+    _require_window,
+    perceive,
+)
 from video2agent.util import Video2AgentError
 
 FFMPEG = shutil.which("ffmpeg")
@@ -81,13 +91,16 @@ class PerceptionFixtureTests(unittest.TestCase):
               "[0:v][1:v]overlay=x=300:y=80:enable='lt(t,2)'[a];"
               "[a][2:v]overlay=x=300:y=80:enable='gte(t,2)'",
               "-pix_fmt", "yuv420p", str(cls.dir / "color.mp4")])
-        # A loop that starts mid-shot (static until 2.5 s, then a 1 s cycle):
-        # the shot-level average hides it, so the detector must look at runs.
+        # Three seconds of static video followed by four one-second cycles.
         _run([ff, *common,
-              "-f", "lavfi", "-i", "color=c=0x203040:s=640x360:d=6:r=30",
-              "-f", "lavfi", "-i", "color=c=0xffa500:s=80x80:d=6:r=30",
-              "-filter_complex", "[0:v][1:v]overlay=x='280+120*sin(2*PI*t/1)':y=140:enable='gte(t,2.5)'",
+              "-f", "lavfi", "-i", "color=c=0x203040:s=640x360:d=7:r=30",
+              "-f", "lavfi", "-i", "color=c=0xffa500:s=80x80:d=7:r=30",
+              "-filter_complex", "[0:v][1:v]overlay=x='280+120*sin(2*PI*t)':y=140:enable='gte(t,3)'",
               "-pix_fmt", "yuv420p", str(cls.dir / "midloop.mp4")])
+        _run([ff, *common,
+              "-f", "lavfi", "-i", "color=black:s=1920x1080:d=3:r=15",
+              "-vf", "drawbox=x=986:y=563:w=8:h=8:color=0x505050:t=fill:enable='gte(t,1.5)'",
+              "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(cls.dir / "tiny.mp4")])
         # A 3 s loop over 12 s: a windowed scan must still see >= 2 cycles,
         # which only happens when the window's own frames are used.
         _run([ff, *common,
@@ -144,6 +157,14 @@ class PerceptionFixtureTests(unittest.TestCase):
     def window(self, name: str, start: int, end: int, fps: int = 15, **kw) -> dict:
         return _perceive_media(str(self.dir / name), start_ms=start, end_ms=end,
                                fps=fps, **kw)
+
+    def register_clip(self, name: str, duration_ms: int) -> tuple[Config, str]:
+        cfg = Config(home=self.dir / "library")
+        path = self.dir / name
+        with Database(cfg.db_path) as db:
+            video = db.upsert_video({"source_path": str(path), "source_uri": str(path),
+                                     "source_kind": "local", "status": "ready", "duration_ms": duration_ms})
+        return cfg, video["id"]
 
     def test_hard_cuts_land_on_the_known_times(self) -> None:
         vpm = self.clip("cuts.mp4", 6000)
@@ -242,6 +263,7 @@ class PerceptionFixtureTests(unittest.TestCase):
     def test_still_clip_has_no_events_and_says_so(self) -> None:
         vpm = self.clip("static.mp4", 6000)
         self.assertEqual(vpm["moments"], [])
+        self.assertIsNone(vpm["regions"]["crop"])
         self.assertEqual(vpm["shots"], [{"id": "s0", "start_ms": 0, "end_ms": 6000,
                                         "motion": 0.0, "peak_ms": 0}])
         loop = vpm["rhythm"]["loop"]
@@ -268,14 +290,54 @@ class PerceptionFixtureTests(unittest.TestCase):
         self.assertAlmostEqual(loop["period_ms"], 2000, delta=120)
         self.assertGreaterEqual(loop["cycles"], 2)
 
-    def test_loop_that_starts_mid_shot_is_not_guessed(self) -> None:
-        # Known v0 limit: the detector compares the shot average, so a loop that
-        # starts mid-shot is not measured. It must say so instead of inventing a
-        # period (a real browser recording made it report 417 ms for a 1 s loop).
-        vpm = self.clip("midloop.mp4", 6000)
+    def test_loop_that_starts_mid_shot_uses_active_span(self) -> None:
+        vpm = self.window("midloop.mp4", 500, 7000)
         loop = vpm["rhythm"]["loop"]
-        self.assertFalse(loop["found"], json.dumps(loop))
-        self.assertEqual(loop["reason"], "not_detected")
+        self.assertEqual(vpm["shot_count"], 1)
+        self.assertTrue(loop["found"], json.dumps(loop))
+        self.assertAlmostEqual(loop["period_ms"], 1000, delta=80)
+        self.assertAlmostEqual(loop["start_ms"], 3000, delta=100)
+        self.assertAlmostEqual(loop["end_ms"], 7000, delta=100)
+
+    def test_roi_cli_detects_tiny_change_and_returns_full_frame_crops(self) -> None:
+        full = self.clip("tiny.mp4", 3000)
+        self.assertIsNone(full["regions"]["crop"])
+        cfg, vid = self.register_clip("tiny.mp4", 3000)
+        out = StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli_main(["perceive", vid, "--home", str(cfg.home), "--json", "--brief",
+                                       "--fps", "15", "--roi", "0.5,0.5,0.05,0.08"]), 0)
+        zoom = json.loads(out.getvalue())
+        self.assertEqual(zoom["roi"], [0.5, 0.5, 0.05, 0.08])
+        self.assertEqual((zoom["media"]["decode_w"], zoom["media"]["decode_h"]), (320, 180))
+        self.assertEqual(zoom["sampling"]["min_change_px"], 0.6)
+        self.assertEqual(zoom["regions"]["bbox"], [1, 2, 1, 2])
+        self.assertEqual(zoom["regions"]["crop"], "0.5125,0.5159,0.0063,0.0159")
+        self.assertTrue(zoom["moments"], zoom)
+        moment = zoom["moments"][0]
+        self.assertAlmostEqual(moment["t_ms"], 1500, delta=100)
+        self.assertEqual(moment["cell"], [1, 2])
+        self.assertEqual(moment["crop"], "0.5103,0.5104,0.0106,0.0271")
+
+    def test_comparison_reports_flicker_resolved_and_cells_lost(self) -> None:
+        cfg, before = self.register_clip("flicker.mp4", 6000)
+        _, after = self.register_clip("static.mp4", 6000)
+        self.assertEqual(perceive(cfg, after, fps=30), perceive(cfg, after, fps=30, compare_video_id=None))
+        vpm = perceive(cfg, before, compare_video_id=after, fps=30, brief=True)
+        self.assertEqual((vpm["ok"], vpm["vpm"], vpm["video_id"], vpm["compare_video_id"]),
+                         (True, 1, before, after))
+        self.assertEqual(vpm["before"]["video_id"], before)
+        self.assertEqual(vpm["after"]["video_id"], after)
+        metrics = vpm["comparison"]
+        self.assertEqual(metrics["flicker"], {"before": "brightness", "after": None, "resolved": True})
+        self.assertTrue(metrics["lost_cells"])
+        self.assertEqual(metrics["gained_cells"], [])
+        self.assertEqual(metrics["same_active_cells"], 0)
+        self.assertEqual(metrics["active_cells_delta"], -len(metrics["lost_cells"]))
+        self.assertEqual(metrics["cut_count_delta"], 0)
+        self.assertEqual(metrics["pts_gaps"], {"before": 0, "after": 0, "delta": 0})
+        self.assertLess(metrics["motion_mean"]["delta"], 0)
+        self.assertLess(len(json.dumps(vpm)), 4000)
 
     def test_brightness_flicker_is_capture_not_motion(self) -> None:
         vpm = self.clip("flicker.mp4", 6000, fps=30)
@@ -290,6 +352,7 @@ class PerceptionFixtureTests(unittest.TestCase):
         self.assertTrue(color, "a colour-only change must not be invisible: " + json.dumps(vpm["moments"]))
         self.assertAlmostEqual(color[0]["t_ms"], 2000, delta=150)
         self.assertAlmostEqual(color[0]["onset_ms"], 2000, delta=150)
+        self.assertRegex(color[0]["crop"], r"^\d\.\d{4}(,\d\.\d{4}){3}$")
 
     def test_dropped_frames_show_up_in_pts(self) -> None:
         vpm = self.clip("drop.mp4", 6000)
@@ -330,6 +393,23 @@ class PerceptionFixtureTests(unittest.TestCase):
 
 
 class PerceptionBudgetTests(unittest.TestCase):
+    def test_grid_crop_uses_inclusive_cells_and_clips_padding(self) -> None:
+        self.assertEqual(_grid_to_crop(0, 0, 0, 0, 5, 8), "0.0000,0.0000,0.1688,0.2700")
+        self.assertEqual(_grid_to_crop(1, 2, 2, 4, 5, 8, pad_cells=0), "0.2500,0.2000,0.3750,0.4000")
+        self.assertEqual(_grid_to_crop(4, 7, 4, 7, 5, 8, roi=(0.5, 0.4, 0.5, 0.6)),
+                         "0.9156,0.8380,0.0844,0.1620")
+        self.assertEqual(_grid_to_crop(4, 7, 4, 7, 5, 8, roi=(0.99999, 0.99999, 0.00001, 0.00001)),
+                         "0.9999,0.9999,0.0001,0.0001")
+
+    def test_roi_validation_and_clamping(self) -> None:
+        self.assertEqual(_parse_roi(" .75, .5, 1, .75 "), (0.75, 0.5, 0.25, 0.5))
+        for roi in ("", "0,0,1", "0,0,1,1,1", "1,0,1,1", "0,-1,1,1", "0,0,0,1",
+                    "0,0,1,1.1", "0,0,nan,1", "0,0,1,inf", "left,0,1,1"):
+            with self.subTest(roi=roi):
+                with self.assertRaises(Video2AgentError) as ctx:
+                    _perceive_media("unused.mp4", roi=roi)
+                self.assertEqual(ctx.exception.code, "E_ARGS")
+
     def test_many_shots_are_merged_without_losing_coverage(self) -> None:
         shots = [{"id": f"s{i}", "start_ms": i * 1000, "end_ms": (i + 1) * 1000,
                   "motion": float(i % 7), "peak_ms": i * 1000 + 500} for i in range(40)]
@@ -338,6 +418,26 @@ class PerceptionBudgetTests(unittest.TestCase):
         self.assertLessEqual(len(rows), 20)
         self.assertEqual(rows[0]["start_ms"], 0, "the map must still cover the clip")
         self.assertEqual(rows[-1]["end_ms"], 40_000)
+
+    def test_moment_cell_box_expands_connected_active_cells(self) -> None:
+        import numpy as np
+
+        from video2agent.perception import _moment_cell_box
+        from video2agent.pipeline import _normalize_crop
+
+        cells = np.zeros((3, 5, 8), dtype=np.float32)
+        # Wide toast spanning [4, 0], [4, 1], [4, 2] plus an unrelated distant blip at [0, 7]
+        cells[1, 4, 0] = 0.9
+        cells[1, 4, 1] = 1.0
+        cells[1, 4, 2] = 1.2
+        cells[1, 0, 7] = 1.1
+        box = _moment_cell_box(cells, {"t_ms": 2000, "cell": [4, 2]}, start_ms=0, fps=1)
+        self.assertEqual(box, (4, 0, 4, 2))
+        crop = _grid_to_crop(*box, 5, 8)
+        self.assertEqual(_normalize_crop(crop), tuple(float(p) for p in crop.split(",")))
+        with self.assertRaises(Video2AgentError) as ctx:
+            _normalize_crop("0.1,0.2,0.3")
+        self.assertEqual(ctx.exception.code, "E_ARGS")
 
     def test_long_video_needs_a_window(self) -> None:
         with self.assertRaises(Video2AgentError) as ctx:

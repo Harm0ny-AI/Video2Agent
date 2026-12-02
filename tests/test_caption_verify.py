@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from video2agent.caption_verify import _cached_model, text_similarity, verify_caption_audio
+from video2agent.caption_verify import text_similarity, verify_caption_audio
+from video2agent.local_models import cached_asr_route
 
 
 class _Cfg(dict):
@@ -42,7 +43,7 @@ class CaptionAudioVerifyTest(unittest.TestCase):
             # The two 7s windows of a 70s video start at 0 and 7s in the
             # concatenated sample; give each window its own ASR segment.
             asr_segments.append({"text": heard, "start_ms": 7_000})
-        with patch("video2agent.caption_verify.whisper_cache_state", return_value={"cached": cached}), \
+        with patch("video2agent.local_models.whisper_cache_state", return_value={"cached": cached}), \
              patch("video2agent.local_models.asr_runtime_available", return_value=True), \
              patch("video2agent.cloud.asr_ready", return_value=False), \
              patch("video2agent.caption_verify.extract_audio_windows", side_effect=fake_extract), \
@@ -62,7 +63,7 @@ class CaptionAudioVerifyTest(unittest.TestCase):
         result = self._run(caption, caption)
         self.assertEqual(result["verdict"], "verified")
         self.assertGreaterEqual(result["score"], 0.18)
-        self.assertEqual(result["model"], "tiny")
+        self.assertEqual(result["model"], "small")
         self.assertGreaterEqual(result["seconds"], 0.0)
 
     def test_joke_caption_is_rejected(self):
@@ -126,16 +127,18 @@ class CaptionAudioVerifyTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "unknown")
         self.assertEqual(result["reason"], "script_differs")
 
-    def test_medium_is_not_loaded_for_a_16s_check(self):
-        with patch("video2agent.caption_verify.whisper_cache_state",
-                   side_effect=lambda model: {"cached": model == "medium"}):
-            self.assertIsNone(_cached_model(self.cfg))
+    def test_unselected_medium_is_not_loaded_as_a_fallback(self):
+        with patch("video2agent.local_models.whisper_cache_state",
+                   side_effect=lambda model: {"cached": model == "medium"}), \
+             patch("video2agent.local_models.asr_runtime_available", return_value=True):
+            self.assertEqual(cached_asr_route(self.cfg), (True, None))
 
     def test_configured_cached_model_is_preferred(self):
         self.cfg["asr_model"] = "small"
-        with patch("video2agent.caption_verify.whisper_cache_state",
-                   side_effect=lambda model: {"cached": model in {"tiny", "small"}}):
-            self.assertEqual(_cached_model(self.cfg), "small")
+        with patch("video2agent.local_models.whisper_cache_state",
+                   side_effect=lambda model: {"cached": model in {"tiny", "small"}}), \
+             patch("video2agent.local_models.asr_runtime_available", return_value=True):
+            self.assertEqual(cached_asr_route(self.cfg), (True, "small"))
 
     def test_no_cached_model_keeps_caption(self):
         result = self._run(

@@ -542,7 +542,7 @@ class BatchCliTests(PromoTestBase):
         with patch.object(browser, "profiles", return_value=payload) as fake:
             out = cli._run_douyin(args, SimpleNamespace(home=self.home))
         self.assertEqual(out, payload)
-        fake.assert_called_once_with(raw, entry_timeout_s=12.0)
+        fake.assert_called_once_with(raw, cookie_path=self.home / "cookies" / "douyin.txt", entry_timeout_s=12.0)
 
     def test_exit_code_zero_on_partial_and_one_on_all_failure(self):
         raw = json.dumps([sec_uid(0)])
