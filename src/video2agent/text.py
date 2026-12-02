@@ -531,7 +531,16 @@ _DOWNLOAD_WATCH_INTERVAL_S = 1.5
 
 _MODEL_REPOS = {
     "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
 }
+
+
+def whisper_hub_dir() -> Path:
+    cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    hf_home = Path(os.environ.get("HF_HOME") or cache_home / "huggingface").expanduser()
+    return Path(cache).expanduser() if cache else hf_home / "hub"
 
 
 def whisper_cache_dir(model_size: str) -> Path:
@@ -543,14 +552,10 @@ def whisper_cache_dir(model_size: str) -> Path:
     raw = Path(str(model_size)).expanduser()
     if raw.is_dir():
         return raw
-    cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    hf_home = Path(os.environ.get("HF_HOME") or cache_home / "huggingface").expanduser()
-    hub = Path(cache).expanduser() if cache else hf_home / "hub"
     repo = _MODEL_REPOS.get(str(model_size))
     if not repo:
         repo = str(model_size) if "/" in str(model_size) else f"Systran/faster-whisper-{model_size}"
-    return hub / f"models--{repo.replace('/', '--')}"
+    return whisper_hub_dir() / f"models--{repo.replace('/', '--')}"
 
 
 def whisper_cache_state(model_size: str) -> dict[str, Any]:

@@ -1288,7 +1288,7 @@ def _analyze(
                         asr_failure = exc
                         _, asr_model = _local_asr_route(cfg)
             if not cloud_done and not cloud_empty and asr_model is not None:
-                preferred_asr = str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL)
+                preferred_asr = local_models.asr_model_for_runtime(str(cfg.get("asr_model") or fast_asr.DEFAULT_MODEL))
                 use_fast = fast_asr.is_fast_asr_model(asr_model)
                 if asr_model != preferred_asr:
                     if use_fast != fast_asr.is_fast_asr_model(preferred_asr):

@@ -49,6 +49,9 @@ Even when the user does not explicitly mention "video", if a question is best an
 
 ## Hard Rules
 
+- When a tool returns `update_hint`, answer the user first and briefly mention the new version once at the end.
+  Ask before calling `video_settings(action="upgrade")`. If the update is manual, show the command in the hint.
+
 - **Gentle setup follow-up.** Answer first with what is available. When missing speech recognition blocks the answer, ask one brief question offering local (private, no API key, SenseVoice ~229 MB) or cloud (no local download). If the user explicitly chooses local, call `video_settings(action="setup_local_asr", model="sensevoice")` directly or pass their chosen model. If they choose cloud, call `video_settings(action="open_ui", section="cloud")`. Skip the offer when captions are ready or there is no speech. For OCR or account hints, offer to open the relevant Settings section. Get explicit permission before installing, opening Settings, or sending a login QR code.
 - **Cite exact timecodes (`HH:MM:SS`)** grounded in tool outputs; never invent timestamps or unseen slide details.
 - **Be honest about unread OCR**: if OCR is pending/partial/failed or captions mismatched, say so clearly rather than claiming text does not exist.

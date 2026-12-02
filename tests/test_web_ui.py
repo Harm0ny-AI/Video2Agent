@@ -208,10 +208,45 @@ class UiSettingsTests(unittest.TestCase):
 
 
 class WebUiServerTests(unittest.TestCase):
+    def test_removes_legacy_cache_without_changing_asr_selection_and_resets_ocr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hub = root / "hub"
+            snap = hub / "models--Systran--faster-whisper-medium" / "snapshots" / "abc"
+            snap.mkdir(parents=True)
+            (snap / "model.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+            config = root / "user-ocr.yaml"
+            config.write_text("Global: {}\n", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"HF_HUB_CACHE": str(hub)}),
+                patch("video2agent.update_check.maybe_refresh_update_cache_async"),
+            ):
+                cfg = load_config(root)
+                local_models.select_ocr(cfg, str(config))
+                handle = start_ui_server(cfg, port=0, open_browser=False, lang="en")
+                try:
+                    headers = {"X-V2A-Token": handle.token}
+                    removed = requests.post(handle.base_url + "/api/models/uninstall", headers=headers,
+                                            json={"model": "medium"}, timeout=5)
+                    removed.raise_for_status()
+                    models = removed.json()["models"]
+                    self.assertTrue(models["removed"])
+                    self.assertEqual(models["asr"]["selected"], "sensevoice")
+                    self.assertEqual(models["cached_models"], [])
+                    reset = requests.post(handle.base_url + "/api/models/uninstall-ocr", headers=headers,
+                                          json={}, timeout=5)
+                    reset.raise_for_status()
+                    self.assertEqual(reset.json()["models"]["ocr"]["selected"], "builtin")
+                    self.assertTrue(config.is_file())
+                finally:
+                    handle.close()
+
     def test_token_origin_settings_cloud_key_redaction_and_gc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(Path(tmp))
-            handle = start_ui_server(cfg, port=0, open_browser=False, lang="en")
+            with patch("video2agent.update_check.maybe_refresh_update_cache_async"):
+                handle = start_ui_server(cfg, port=0, open_browser=False, lang="en")
             self.addCleanup(handle.close)
             headers = {"X-V2A-Token": handle.token}
 

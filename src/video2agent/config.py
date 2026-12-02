@@ -170,7 +170,7 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
         fast_asr_cache_state,
         fast_asr_runtime_available,
     )
-    from .local_models import asr_runtime_available, cached_asr_route
+    from .local_models import asr_model_for_runtime, asr_runtime_available, cached_asr_route
 
     cfg = cfg or load_config()
     checks: list[dict[str, Any]] = []
@@ -190,7 +190,7 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
     ytdlp = which("yt-dlp")
     add("yt-dlp", bool(ytdlp), ytdlp or "not found", "pip install yt-dlp", required=False)
     add("yt_dlp_python", package_available("yt_dlp"), "python package", "pip install yt-dlp", required=False)
-    selected_model = str(cfg.get("asr_model") or DEFAULT_MODEL)
+    selected_model = asr_model_for_runtime(str(cfg.get("asr_model") or DEFAULT_MODEL))
     canonical = canonical_fast_asr_model(selected_model)
     if canonical:
         asr_runtime = fast_asr_runtime_available(selected_model)

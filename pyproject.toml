@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.5.0"
+version = "0.5.1"
 description = "Local-first MCP server & CLI for AI agents to search YouTube, Bilibili, Douyin, and local videos with timecoded frame evidence."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,6 +14,7 @@ keywords = ["video", "agent", "mcp", "youtube", "asr", "ocr", "bilibili", "douyi
 dependencies = [
   "numpy>=1.26",
   "Pillow>=10.0",
+  "PyYAML>=6.0",
   "segno>=1.6",
   # yt-dlp 2026.10.26 addresses the vulnerable executables; 2026.10.21 and older
   # are called out in its own release notes (MITM / certifi).

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, bili_auth, cloud, fast_asr, local_models
+from . import __version__, bili_auth, cloud, fast_asr, local_models, update_check
 from .config import Config, doctor, load_config
 from .douyin_search import login_status as douyin_login_status
 from .storage import cache_policy, cached_usage, plan_cache_purge, release_media
@@ -171,6 +171,7 @@ class _UiController:
         self._install_task: dict[str, Any] = {"running": False, "component": "", "ok": None, "error": ""}
         self._model_task: dict[str, Any] = {"running": False, "model": "", "ok": None, "error": None}
         self._douyin_task: dict[str, Any] = {"running": False, "ok": None, "error": ""}
+        self._upgrade_task: dict[str, Any] = {"running": False, "ok": None}
 
     def reload_cfg(self) -> Config:
         self.cfg = load_config(self.cfg.home, self.cfg.overrides or None)
@@ -186,6 +187,8 @@ class _UiController:
         return {
             "ok": True,
             "version": __version__,
+            "update": update_check.read_update_status(cfg.home),
+            "upgrade_task": self.upgrade_task_state(),
             "platform": sys.platform,
             "doctor": _safe_doctor(cfg),
             "cloud": cloud_st,
@@ -218,6 +221,32 @@ class _UiController:
     def douyin_task_state(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._douyin_task)
+
+    def upgrade_task_state(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._upgrade_task)
+
+    def start_upgrade(self) -> dict[str, Any]:
+        with self._lock:
+            if self._upgrade_task["running"] or self._upgrade_task.get("restart_required"):
+                return {"ok": True, "started": False, "task": dict(self._upgrade_task)}
+            self._upgrade_task = {"running": True, "ok": None}
+
+        def worker() -> None:
+            try:
+                result = update_check.perform_upgrade(self.reload_cfg())
+            except Exception:  # noqa: BLE001
+                result = {"ok": False, "message": "The update could not be installed. Try again later."}
+            with self._lock:
+                self._upgrade_task = {**result, "running": False}
+
+        try:
+            threading.Thread(target=worker, name="video2agent-upgrade", daemon=True).start()
+        except RuntimeError:
+            with self._lock:
+                self._upgrade_task = {"running": False, "ok": False}
+            return {"ok": True, "started": False, "task": self.upgrade_task_state()}
+        return {"ok": True, "started": True, "task": self.upgrade_task_state()}
 
     def start_install(self, component: str) -> dict[str, Any]:
         comp = str(component or "").strip().lower()
@@ -486,6 +515,13 @@ def _make_handler(controller: _UiController, default_lang: str):
                 if path == "/api/state":
                     self._send_json(200, controller.build_state())
                     return
+                if path == "/api/update/status":
+                    if query.get("force") == ["1"]:
+                        update = update_check.check_for_update(cfg.home, force=True)
+                    else:
+                        update = update_check.read_update_status(cfg.home)
+                    self._send_json(200, {"ok": True, "update": update, "task": controller.upgrade_task_state()})
+                    return
                 if path == "/api/env/install/status":
                     self._send_json(200, {
                         "ok": True,
@@ -540,6 +576,9 @@ def _make_handler(controller: _UiController, default_lang: str):
                 cfg = controller.reload_cfg()
                 data = self._read_json()
 
+                if path == "/api/update/upgrade":
+                    self._send_json(200, controller.start_upgrade())
+                    return
                 if path == "/api/doctor/refresh":
                     self._send_json(200, {
                         "ok": True,
@@ -588,11 +627,16 @@ def _make_handler(controller: _UiController, default_lang: str):
                     self._send_json(200, res)
                     return
                 if path == "/api/models/uninstall":
-                    st = local_models.uninstall(cfg, str(data.get("model") or ""))
+                    result = local_models.uninstall(cfg, str(data.get("model") or ""))
+                    st = result if result["model"] == cfg.get("asr_model") else {**result, **local_models.status(cfg)}
                     self._send_json(200, {"ok": True, "models": st})
                     return
                 if path == "/api/models/select-ocr":
                     st = local_models.select_ocr(cfg, str(data.get("config_path") or ""))
+                    self._send_json(200, {"ok": True, "models": st})
+                    return
+                if path == "/api/models/uninstall-ocr":
+                    st = local_models.uninstall_ocr(cfg, str(data.get("config_path") or ""))
                     self._send_json(200, {"ok": True, "models": st})
                     return
                 if path == "/api/bili/start":
@@ -695,6 +739,7 @@ def start_ui_server(
 
     thread = threading.Thread(target=httpd.serve_forever, name=f"v2a-ui-{bound_port}", daemon=True)
     thread.start()
+    update_check.maybe_refresh_update_cache_async(cfg.home)
 
     base_url = f"http://127.0.0.1:{bound_port}"
     lang_q = f"&lang={chosen_lang}" if chosen_lang in ("en", "zh") else ""
@@ -858,6 +903,9 @@ _HTML_TEMPLATE = """<!doctype html>
     .badge.err { background: var(--err-bg); color: var(--err-text); border-color: transparent; }
     .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .env-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .update-bar { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 10px; }
+    .update-bar .row { margin-top: 0; }
     .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 10px; }
     .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
     .install-command { display: block; overflow-wrap: anywhere; user-select: all; }
@@ -981,6 +1029,21 @@ _HTML_TEMPLATE = """<!doctype html>
         subtitle: "Environment checks, local models, optional cloud services, platform accounts, and preferences.",
         envTitle: "Environment Check",
         recheck: "Recheck",
+        checkUpdates: "Check Updates",
+        checkingUpdates: "Checking…",
+        updateAvailable: "New version available",
+        currentVersion: "Current version",
+        updateNow: "Update Now",
+        updating: "Updating…",
+        updateDone: "Update complete. Restart your AI client to use the new version.",
+        skillsRefreshed: "Installed Skills were refreshed.",
+        updateFailed: "The update could not be installed. Try again later.",
+        updateCheckFailed: "Could not check for updates. Try again later.",
+        updateCurrent: "You’re up to date.",
+        updateUnknown: "No update check result is available.",
+        updateManual: "Run this command to update, then restart your AI client.",
+        copyUpdate: "Copy",
+        copyUpdateFailed: "Select and copy the command manually.",
         installOcr: "Install Local Text Reading",
         installBrowser: "Prepare Browser Sign-In",
         installing: "Installing...",
@@ -1023,6 +1086,10 @@ _HTML_TEMPLATE = """<!doctype html>
         downloadModel: "Download",
         downloading: "Downloading...",
         uninstallModel: "Uninstall",
+        legacyModels: "Previously downloaded models",
+        useLegacyModel: "Use",
+        resetCustomOcr: "Remove custom OCR",
+        confirmResetCustomOcr: "Remove the custom OCR selection and its downloaded cache?",
         cachedYes: "Ready",
         cachedNo: "Model download required",
         asrDisabled: "Local recognition is off",
@@ -1079,6 +1146,21 @@ _HTML_TEMPLATE = """<!doctype html>
         subtitle: "环境检查、本机模型、可选云端服务、平台账号与偏好。",
         envTitle: "环境检查",
         recheck: "重新检测",
+        checkUpdates: "检查更新",
+        checkingUpdates: "正在检查…",
+        updateAvailable: "发现新版本",
+        currentVersion: "当前版本",
+        updateNow: "立即更新",
+        updating: "正在更新…",
+        updateDone: "更新完成。请重启 AI 客户端以使用新版本。",
+        skillsRefreshed: "已刷新安装的技能。",
+        updateFailed: "未能安装更新，请稍后重试。",
+        updateCheckFailed: "未能检查更新，请稍后重试。",
+        updateCurrent: "当前已是最新版本。",
+        updateUnknown: "暂无更新检查结果。",
+        updateManual: "运行以下命令更新，然后重启 AI 客户端。",
+        copyUpdate: "复制",
+        copyUpdateFailed: "请选中命令并手动复制。",
         installOcr: "安装本机画面识字",
         installBrowser: "准备浏览器登录",
         installing: "正在安装…",
@@ -1121,6 +1203,10 @@ _HTML_TEMPLATE = """<!doctype html>
         downloadModel: "下载模型",
         downloading: "下载中…",
         uninstallModel: "卸载缓存",
+        legacyModels: "旧版已下载模型",
+        useLegacyModel: "使用",
+        resetCustomOcr: "移除自定义 OCR",
+        confirmResetCustomOcr: "移除自定义 OCR 设置及其下载缓存？",
         cachedYes: "可用",
         cachedNo: "已启用，需下载模型",
         asrDisabled: "尚未启用本地识别",
@@ -1197,7 +1283,7 @@ _HTML_TEMPLATE = """<!doctype html>
       customModel: "",
       biliQr: null,
       biliKey: "",
-      msg: { cloud: null, models: null, accounts: null, douyin: null, prefs: null, env: null },
+      msg: { cloud: null, models: null, accounts: null, douyin: null, prefs: null, env: null, update: null },
       busy: {},
     };
 
@@ -1257,6 +1343,50 @@ _HTML_TEMPLATE = """<!doctype html>
       return `<div class="msg ${esc(item.kind || "ok")}">${esc(item.key ? t(item.key) : item.text)}</div>`;
     }
 
+    function renderUpdateBar(d) {
+      const update = d.update || {};
+      const task = d.upgrade_task || {};
+      if (!update.update_available && !task.running && task.ok == null) return "";
+      const manual = task.requires_manual || !update.can_self_upgrade;
+      const command = task.upgrade_command || update.upgrade_command || "";
+      const version = (value) => "v" + String(value).replace(/^v/i, "");
+      const available = update.update_available
+        ? `${t("updateAvailable")} ${version(update.latest_version)} · ${t("currentVersion")} ${version(update.current_version)}`
+        : "";
+      return `<div class="update-bar">
+        <div class="row">
+          ${available ? `<span>${esc(available)}</span>` : ""}
+          ${task.running ? `<span role="status">${esc(t("updating"))}</span>` : ""}
+          ${update.update_available && !manual && !task.running && !task.upgraded
+            ? `<button id="btn-upgrade" ${appState.busy.upgrade ? "disabled" : ""}>${esc(t("updateNow"))}</button>` : ""}
+        </div>
+        ${task.upgraded ? msgHtml({ kind: "ok", text: t("updateDone") +
+          (task.skills_refreshed?.updated?.length ? " " + t("skillsRefreshed") : "") }) : ""}
+        ${task.ok === false ? msgHtml({ kind: "err", key: "updateFailed" }) : ""}
+        ${manual && command && !task.running && !task.upgraded ? `
+          <div class="hint">${esc(t("updateManual"))}</div>
+          <div class="row"><code id="update-command" class="install-command">${esc(command)}</code>
+            <button id="btn-copy-update">${esc(t("copyUpdate"))}</button></div>` : ""}
+      </div>`;
+    }
+
+    async function refreshUpdate(force = false) {
+      const res = await api("/api/update/status" + (force ? "?force=1" : ""));
+      appState.data.update = res.update;
+      appState.data.upgrade_task = res.task;
+      return res;
+    }
+
+    async function pollUpgrade() {
+      try {
+        await refreshUpdate();
+        render();
+      } catch {
+        // Keep the last known task state if the connection drops briefly.
+      }
+      if (appState.data.upgrade_task?.running) setTimeout(pollUpgrade, 1000);
+    }
+
     function render() {
       const root = document.getElementById("app");
       const d = appState.data;
@@ -1276,6 +1406,7 @@ _HTML_TEMPLATE = """<!doctype html>
       const asrExtra = asr.extra || "asr";
       const asrState = !asr.runtime_available ? "asrDisabled" : asr.usable ? "cachedYes" : "cachedNo";
       const ocr = models.ocr || {};
+      const legacyModels = (models.cached_models || []).filter((model) => model.legacy);
       const ocrState = !ocr.available ? "ocrNotReady" : ocr.zero_install ? "ocrSystem" : "ocrHighAccuracy";
       const bili = d.bilibili || {};
       const dy = d.douyin || {};
@@ -1329,11 +1460,16 @@ _HTML_TEMPLATE = """<!doctype html>
 
         <div class="card">
           <div class="card-head">
-            <span class="card-title" id="environment">${esc(t("envTitle"))}</span>
-            <button id="btn-recheck">${esc(t("recheck"))}</button>
+            <div class="env-actions">
+              <span class="card-title" id="environment">${esc(t("envTitle"))}</span>
+              <span class="badge">v${esc(d.version)}</span>
+            </div>
+            <div class="env-actions">
+              <button id="btn-check-updates" ${appState.busy.update || d.upgrade_task?.running ? "disabled" : ""}>${esc(t(appState.busy.update ? "checkingUpdates" : "checkUpdates"))}</button>
+              <button id="btn-recheck">${esc(t("recheck"))}</button>
+            </div>
           </div>
           <div class="pills">
-            ${pill(true, "Video2Agent " + d.version)}
             ${pill(ffReady, t("mediaTools"))}
             ${pill(ytCheck.ok, t("videoDownload"))}
             ${pill(Boolean(ocr.available), t("textReading"))}
@@ -1347,6 +1483,8 @@ _HTML_TEMPLATE = """<!doctype html>
           ${!ffReady ? `<div class="hint">${esc(t("ffmpegGuide"))}</div>` : ""}
           ${extraInstallHint([!ocrCheck.ok && "ocr", !pwCheck.ok && "browser"].filter(Boolean))}
           ${msgHtml(appState.msg.env)}
+          ${renderUpdateBar(d)}
+          ${msgHtml(appState.msg.update)}
         </div>
 
         <div class="card">
@@ -1362,10 +1500,19 @@ _HTML_TEMPLATE = """<!doctype html>
             ${asr.runtime_available
               ? `<button id="btn-download-model" class="primary" ${mdlTask.running ? "disabled" : ""}>${esc(mdlTask.running ? t("downloading") : t("downloadModel"))}</button>`
               : extrasBlocked ? "" : `<button id="btn-enable-asr" class="primary" ${instTask.running || mdlTask.running ? "disabled" : ""}>${esc(mdlTask.running ? t("installing") : t("enableAsr"))}</button>`}
-            <button id="btn-uninstall-model" ${!asr.cached || mdlTask.running ? "disabled" : ""}>${esc(t("uninstallModel"))}</button>
+            <button id="btn-uninstall-model" ${!asr.cached || asr.uninstallable === false || mdlTask.running ? "disabled" : ""}>${esc(t("uninstallModel"))}</button>
           </div>
+          ${legacyModels.length ? `<div class="row">
+            <span class="hint">${esc(t("legacyModels"))}</span>
+            ${legacyModels.map((model) => `<span>
+              ${esc(model.model)}
+              <button data-select-model="${esc(model.model)}" ${mdlTask.running ? "disabled" : ""}>${esc(t("useLegacyModel"))}</button>
+              <button data-uninstall-model="${esc(model.model)}" ${mdlTask.running ? "disabled" : ""}>${esc(t("uninstallModel"))}</button>
+            </span>`).join("")}
+          </div>` : ""}
           ${!asr.runtime_available && extrasBlocked ? (extraInstallHint([asrExtra]) || `<div class="hint">${esc(t("asrSetupUnavailable"))}</div>`) : ""}
           <div class="hint">${esc(t(ocrState))}</div>
+          ${ocr.selected === "custom" ? `<div class="row"><button id="btn-reset-custom-ocr">${esc(t("resetCustomOcr"))}</button></div>` : ""}
           ${msgHtml(appState.msg.models)}
         </div>
 
@@ -1525,6 +1672,50 @@ _HTML_TEMPLATE = """<!doctype html>
       });
 
       const byId = (id) => document.getElementById(id);
+
+      byId("btn-check-updates").onclick = async () => {
+        appState.busy.update = true;
+        appState.msg.update = null;
+        render();
+        try {
+          const { update } = await refreshUpdate(true);
+          if (update.check_error) appState.msg.update = { kind: "err", key: "updateCheckFailed" };
+          else if (!update.update_available) appState.msg.update = { kind: "ok", key: update.checked_at ? "updateCurrent" : "updateUnknown" };
+        } catch {
+          appState.msg.update = { kind: "err", key: "updateCheckFailed" };
+        } finally {
+          appState.busy.update = false;
+          render();
+        }
+      };
+
+      const upgradeButton = byId("btn-upgrade");
+      if (upgradeButton) upgradeButton.onclick = async () => {
+        appState.busy.upgrade = true;
+        appState.msg.update = null;
+        render();
+        try {
+          const { task } = await api("/api/update/upgrade", { body: {} });
+          appState.data.upgrade_task = task;
+          if (task.running) setTimeout(pollUpgrade, 1000);
+        } catch {
+          appState.msg.update = { kind: "err", key: "updateFailed" };
+        } finally {
+          appState.busy.upgrade = false;
+          render();
+        }
+      };
+
+      const copyUpdateButton = byId("btn-copy-update");
+      if (copyUpdateButton) copyUpdateButton.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(byId("update-command").textContent);
+          appState.msg.update = { kind: "ok", key: "copied" };
+        } catch {
+          appState.msg.update = { kind: "warn", key: "copyUpdateFailed" };
+        }
+        render();
+      };
 
       byId("btn-recheck").onclick = async () => {
         const res = await api("/api/doctor/refresh", { body: {} });
@@ -1688,10 +1879,10 @@ _HTML_TEMPLATE = """<!doctype html>
           }
         };
       }
-      byId("btn-uninstall-model").onclick = async () => {
-        if (!window.confirm(t("confirmUninstall"))) return;
+      const removeModel = async (endpoint, body, confirmMessage) => {
+        if (!window.confirm(t(confirmMessage))) return;
         try {
-          const res = await api("/api/models/uninstall", { body: { model: appState.data.models?.asr?.selected } });
+          const res = await api("/api/models/" + endpoint, { body });
           appState.data.models = res.models;
           appState.msg.models = { kind: "ok", text: t("savedOk") };
         } catch (err) {
@@ -1699,6 +1890,12 @@ _HTML_TEMPLATE = """<!doctype html>
         }
         render();
       };
+      byId("btn-uninstall-model").onclick = () => removeModel("uninstall", { model: appState.data.models?.asr?.selected }, "confirmUninstall");
+      document.querySelectorAll("[data-uninstall-model]").forEach((button) => {
+        button.onclick = () => removeModel("uninstall", { model: button.dataset.uninstallModel }, "confirmUninstall");
+      });
+      const resetOcr = byId("btn-reset-custom-ocr");
+      if (resetOcr) resetOcr.onclick = () => removeModel("uninstall-ocr", {}, "confirmResetCustomOcr");
 
       const pollBili = async (key) => {
         if (appState.biliKey !== key) return;
@@ -1829,6 +2026,14 @@ _HTML_TEMPLATE = """<!doctype html>
 
     refreshState().then(() => {
       document.getElementById(window.location.hash.slice(1))?.scrollIntoView();
+      if (appState.data.upgrade_task?.running) setTimeout(pollUpgrade, 1000);
+      else if (!appState.busy.update) setTimeout(async () => {
+        if (appState.busy.update || appState.busy.upgrade || appState.data.upgrade_task?.running) return;
+        try {
+          await refreshUpdate();
+          render();
+        } catch {}
+      }, 3000);
     });
   </script>
 </body>

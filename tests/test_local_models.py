@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import os
 import subprocess
@@ -9,6 +8,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stdout
+from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -21,6 +21,10 @@ class LocalModelTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="vp-model-")
         self.cfg = load_config(self.tmp.name)
+        self.hub = Path(self.tmp.name).resolve() / "hub"
+        env = patch.dict(os.environ, {"HF_HUB_CACHE": str(self.hub)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -42,11 +46,12 @@ class LocalModelTest(unittest.TestCase):
                 self.assertEqual(legacy["asr"]["extra"], "asr")
 
     def test_setup_installs_only_missing_components_and_persists_selection(self):
+        parakeet_checks = chain([False], repeat(True))
         with (
             patch.object(fast_asr, "fast_asr_runtime_available", side_effect=[False, True, True, True, True]),
-            patch.object(fast_asr, "fast_asr_cache_state", side_effect=[
-                {"cached": False}, {"cached": True}, {"cached": True}, {"cached": True},
-            ]),
+            patch.object(fast_asr, "fast_asr_cache_state", side_effect=lambda _, model: {
+                "cached": next(parakeet_checks) if model in {"parakeet", "parakeet-v3"} else False,
+            }),
             patch.object(local_models, "install_extra_runtime") as install,
             patch.object(local_models, "download") as download,
         ):
@@ -172,6 +177,8 @@ class LocalModelTest(unittest.TestCase):
         (model / "config.json").write_text("{}", encoding="utf-8")
         state = local_models.status(self.cfg, str(model))
         self.assertTrue(state["asr"]["cached"])
+        self.assertFalse(state["asr"]["uninstallable"])
+        self.assertNotIn(str(model), {entry["model"] for entry in state["cached_models"]})
         self.assertTrue(state["custom"])
         selected = local_models.select(self.cfg, str(model))
         self.assertEqual(selected["asr"]["selected"], str(model))
@@ -190,6 +197,51 @@ class LocalModelTest(unittest.TestCase):
             self.assertFalse(result["asr"]["cached"])
             self.assertFalse(model.exists())
 
+    def test_legacy_whisper_cache_discovery_routing_and_uninstall(self):
+        cases = {
+            "small": "Systran/faster-whisper-small",
+            "base": "Systran/faster-whisper-base",
+            "tiny": "Systran/faster-whisper-tiny",
+            "medium": "Systran/faster-whisper-medium",
+            "large-v3": "Systran/faster-whisper-large-v3",
+            "large-v2": "Systran/faster-whisper-large-v2",
+            "distil-large-v3": "Systran/faster-distil-whisper-large-v3",
+            "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+            "Org/faster-whisper-custom": "Org/faster-whisper-custom",
+        }
+        incomplete = self.hub / "models--Org--whisper-partial" / "snapshots" / "abc"
+        incomplete.mkdir(parents=True)
+        (incomplete / "model.bin.incomplete").write_bytes(b"partial")
+        with (
+            patch.object(fast_asr, "fast_asr_runtime_available", return_value=False),
+            patch.object(local_models, "asr_runtime_available", return_value=True),
+        ):
+            for name, repo in cases.items():
+                with self.subTest(model=name):
+                    cached = self.hub / ("models--" + repo.replace("/", "--"))
+                    snap = cached / "snapshots" / "abc"
+                    snap.mkdir(parents=True)
+                    (snap / "model.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+                    (snap / "config.json").write_text("{}", encoding="utf-8")
+                    expected = [{
+                        "model": name, "bytes": 2 * 1024 * 1024 + 2, "path": str(cached),
+                        "legacy": True, "engine": "faster-whisper", "uninstallable": True,
+                    }]
+                    self.assertEqual(local_models.list_cached_asr_models(self.cfg), expected)
+                    self.assertEqual(local_models.status(self.cfg)["cached_models"], expected)
+                    route = repo if name == "large-v3-turbo" else name
+                    self.assertEqual(local_models.cached_asr_route(self.cfg), (True, route))
+                    selected = local_models.select(self.cfg, name)
+                    self.assertEqual(selected["asr"]["extra"], "asr")
+                    self.assertTrue(selected["asr"]["usable"])
+                    self.assertTrue(selected["asr"]["uninstallable"])
+                    self.assertEqual(local_models.cached_asr_route(self.cfg), (True, route))
+                    self.assertTrue(local_models.uninstall(self.cfg)["removed"])
+                    self.assertFalse(cached.exists())
+                    self.assertEqual(local_models.list_cached_asr_models(self.cfg), [])
+                    local_models.select(self.cfg, "sensevoice")
+        self.assertTrue(incomplete.is_dir())
+
     def test_custom_local_path_is_never_deleted(self):
         model = Path(self.tmp.name) / "my-keep"
         model.mkdir()
@@ -199,6 +251,29 @@ class LocalModelTest(unittest.TestCase):
             local_models.uninstall(self.cfg, str(model))
         self.assertEqual(ctx.exception.code, "E_MODEL_UNINSTALL")
         self.assertTrue(model.exists())
+
+    def test_saved_whisper_turbo_alias_keeps_the_separate_sherpa_cache(self):
+        alias = "large-v3-turbo"
+        repo = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+        snap = self.hub / ("models--" + repo.replace("/", "--")) / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        (snap / "model.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+        (snap / "config.json").write_text("{}", encoding="utf-8")
+        self.cfg.set("asr_model", alias)
+        with (
+            patch.object(fast_asr, "fast_asr_cache_state", side_effect=lambda _, model: {
+                "cached": model == "whisper-turbo", "bytes": 100, "path": "separate-sherpa-cache",
+            }),
+            patch.object(fast_asr, "uninstall_fast_asr") as uninstall_fast,
+            patch.object(local_models, "asr_runtime_available", return_value=True),
+        ):
+            self.assertEqual(local_models.cached_asr_route(self.cfg), (True, repo))
+            self.assertEqual([m["model"] for m in local_models.list_cached_asr_models(self.cfg)], ["whisper-turbo", alias])
+            self.assertTrue(local_models.uninstall(self.cfg)["removed"])
+            self.assertFalse(local_models.uninstall(self.cfg)["removed"])
+            uninstall_fast.assert_not_called()
+            self.assertEqual(load_config(self.tmp.name).get("asr_model"), repo)
+            self.assertTrue(local_models.status(self.cfg, "whisper-turbo")["asr"]["cached"])
 
     def test_local_ocr_model_selection(self):
         config = Path(self.tmp.name) / "ocr.yaml"
@@ -223,10 +298,6 @@ class LocalModelTest(unittest.TestCase):
         self.assertEqual(selected["ocr"]["selected"], "custom")
         self.assertEqual(selected["ocr"]["config_path"], str(config.resolve()))
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("rapidocr_onnxruntime"),
-        "generating a legacy RapidOCR config needs rapidocr-onnxruntime",
-    )
     def test_huggingface_ocr_onnx_repo_generates_config(self):
         repo = Path(self.tmp.name) / "hf-onnx"
         for rel in ("PP-OCRv4/ch_PP-OCRv4_det_infer.onnx", "PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx", "PP-OCRv1/ch_ppocr_mobile_v2.0_cls_infer.onnx"):
@@ -234,13 +305,62 @@ class LocalModelTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fake")
         stub = types.SimpleNamespace(snapshot_download=lambda *a, **k: str(repo))
-        with patch.dict(sys.modules, {"huggingface_hub": stub}):
+        with patch.dict(sys.modules, {"huggingface_hub": stub, "rapidocr_onnxruntime": None}):
             selected = local_models.select_ocr(self.cfg, "example/onnx-ocr")
         generated = Path(selected["ocr"]["config_path"])
         self.assertTrue(generated.is_file())
         text = generated.read_text(encoding="utf-8")
         self.assertIn("ch_PP-OCRv4_det_infer.onnx", text)
         self.assertIn("ch_PP-OCRv4_rec_infer.onnx", text)
+
+    def test_ocr_uninstall_cleans_managed_cache_and_leaves_user_files(self):
+        import yaml
+
+        repo = self.hub / "models--Org--ocr"
+        blobs = repo / "blobs"
+        blobs.mkdir(parents=True)
+        det = blobs / "old-resolved-det"
+        det.write_bytes(b"fake")
+        rec = repo / "snapshots" / "abc" / "missing-rec.onnx"
+        user = self.cfg.home / "user" / "hub" / "models--Org--user"
+        user.mkdir(parents=True)
+        cls = user / "cls.onnx"
+        cls.write_bytes(b"fake")
+        model_yaml = yaml.safe_dump({
+            "Det": {"model_path": str(det)}, "Rec": {"model_path": str(rec)}, "Cls": {"model_path": str(cls)},
+        })
+        managed = self.cfg.home / "models" / "ocr" / "Org__ocr.yaml"
+        managed.parent.mkdir(parents=True)
+        managed.write_text(model_yaml, encoding="utf-8")
+        user_config = user / "config.yaml"
+        user_config.write_text(model_yaml, encoding="utf-8")
+
+        selected = local_models.select_ocr(self.cfg, str(user_config))
+        self.assertTrue(selected["ocr"]["config_exists"])
+        self.assertTrue(selected["ocr"]["uninstallable"])
+        self.assertFalse(local_models.uninstall_ocr(self.cfg)["removed"])
+        self.assertTrue(repo.is_dir())
+        self.assertTrue(user_config.is_file())
+
+        local_models.select_ocr(self.cfg, str(managed))
+        args = cli._make_parser().parse_args(["models", "uninstall-ocr"])
+        result = cli._run_models(args, self.cfg)
+        self.assertTrue(result["removed"])
+        self.assertFalse(result["ocr"]["uninstallable"])
+        self.assertIsNone(load_config(self.tmp.name).get("ocr_local_config"))
+        self.assertFalse(repo.exists())
+        self.assertFalse(managed.exists())
+        self.assertTrue(cls.is_file())
+        self.assertTrue(user_config.is_file())
+
+    def test_ocr_uninstall_clears_missing_config(self):
+        self.cfg.set("ocr_local_config", str(self.cfg.home / "missing.yaml"))
+        ocr = local_models.status(self.cfg)["ocr"]
+        self.assertFalse(ocr["config_exists"])
+        self.assertTrue(ocr["uninstallable"])
+        result = local_models.uninstall_ocr(self.cfg)
+        self.assertFalse(result["removed"])
+        self.assertEqual(result["ocr"]["selected"], "builtin")
 
 
 if __name__ == "__main__":

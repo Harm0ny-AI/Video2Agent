@@ -576,6 +576,7 @@ def _make_parser() -> argparse.ArgumentParser:
     )
     stp.add_argument("--project", action="store_true", help="Install into the current project directory instead of your user home")
     stp.add_argument("--force", action="store_true")
+    stp.add_argument("--refresh-existing", action="store_true", help="Refresh Skills already installed in your user home")
     # Internal JSON-lines worker used by the DSH Host; hidden from normal help.
     sub.add_parser("__worker", help=argparse.SUPPRESS).set_defaults(command="__worker")
 
@@ -839,11 +840,11 @@ def _make_parser() -> argparse.ArgumentParser:
     lm = cmd("models", "Manage local ASR, OCR, and FFmpeg components")
     lm.add_argument(
         "action",
-        choices=["status", "select", "setup", "download", "uninstall", "select-ocr", "install-ffmpeg"],
+        choices=["status", "select", "setup", "download", "uninstall", "select-ocr", "uninstall-ocr", "install-ffmpeg"],
         help="Use setup to enable local speech recognition and download the selected model",
     )
     lm.add_argument("--model", default=None, help="Preset name, model repository ID, or local model path")
-    lm.add_argument("--ocr-config", default=None, help="Local RapidOCR YAML config; empty selects the built-in model")
+    lm.add_argument("--ocr-config", default=None, help="Local RapidOCR YAML config; uninstall-ocr defaults to the saved selection")
 
     w = sub.add_parser("worker", parents=[common], help=argparse.SUPPRESS)
     w.add_argument("job_id")
@@ -1479,11 +1480,15 @@ def _run_models(args: Any, cfg: Any) -> dict[str, Any]:
     if action == "setup":
         return local_models.setup_local_asr(cfg, args.model or "")
     if action == "download":
-        return local_models.download(cfg, str(getattr(args, "model", None) or ""))
+        model = str(getattr(args, "model", None) or "")
+        result = local_models.download(cfg, model)
+        return {**result, **local_models.status(cfg, model)}
     if action == "uninstall":
         return local_models.uninstall(cfg, str(getattr(args, "model", None) or ""))
     if action == "select-ocr":
         return local_models.select_ocr(cfg, str(getattr(args, "ocr_config", None) or ""))
+    if action == "uninstall-ocr":
+        return local_models.uninstall_ocr(cfg, args.ocr_config or "")
     raise Video2AgentError("E_MODEL_ARGS", f"未知 models 操作：{action}")
 
 
@@ -1653,6 +1658,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     as_json = bool(getattr(args, "json", False))
     try:
+        if args.command == "setup" and args.refresh_existing:
+            from .setup import refresh_installed_skills
+
+            data = refresh_installed_skills()
+            if as_json:
+                print(json_dumps(data))
+            else:
+                print(f"Skills updated {len(data['updated'])}, already current {len(data['unchanged'])}, skipped {len(data['skipped'])}.")
+            return 0
         cfg = load_config(getattr(args, "home", None), _cookie_overrides(args))
         global _TOKEN_LOG_DIR, _TOKEN_LOG_COMMAND
         _TOKEN_LOG_DIR = Path(cfg.db_path).parent

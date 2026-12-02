@@ -132,8 +132,8 @@ class NativeOcrTests(unittest.TestCase):
                 self.assertTrue(visual.ocr_available())
                 self.assertEqual(visual.ocr_image("frame.jpg"), reader.return_value)
                 reader.assert_called_once_with("frame.jpg")
-                with self.assertRaisesRegex(OcrFailed, "RapidOCR"):
-                    visual.ocr_image("frame.jpg", config_path="custom.yaml")
+                with self.assertLogs(visual.__name__, level="WARNING"):
+                    self.assertEqual(visual.ocr_image("frame.jpg", config_path="custom.yaml"), reader.return_value)
                 with patch.object(visual, "ocr_engine", return_value=("", None)):
                     self.assertFalse(visual.ocr_available())
                 self.assertTrue(visual.ocr_available())
@@ -155,4 +155,7 @@ class NativeOcrTests(unittest.TestCase):
             self.assertEqual(status["engine"], "Apple Vision")
             self.assertEqual(status["model"], "System Built-in")
             cfg.set("ocr_local_config", "custom.yaml")
-            self.assertFalse(local_models.status(cfg)["ocr"]["available"])
+            custom = local_models.status(cfg)["ocr"]
+            self.assertTrue(custom["available"])
+            self.assertTrue(custom["zero_install"])
+            self.assertEqual(custom["selected"], "custom")

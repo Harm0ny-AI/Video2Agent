@@ -416,6 +416,22 @@ class McpProtocolUnitTests(unittest.TestCase):
                 self.assertTrue(json.loads(response["result"]["content"][0]["text"])["ok"])
             open_ui.assert_not_called()
 
+    def test_video_settings_uninstall_ocr_clears_saved_selection(self) -> None:
+        from video2agent.config import load_config, save_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(tmp)
+            cfg.set("ocr_local_config", str(cfg.home / "missing.yaml"))
+            save_config(cfg)
+            server = McpServer(home=tmp)
+            response = server.handle_message({
+                "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                "params": {"name": "video_settings", "arguments": {"action": "uninstall_ocr"}},
+            })
+            assert response is not None
+            self.assertFalse(response["result"]["isError"], response)
+            self.assertIsNone(load_config(tmp).get("ocr_local_config"))
+
     def test_open_ui_reports_real_browser_result_on_first_and_reused_server(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             server = McpServer(home=tmp)
@@ -696,6 +712,8 @@ class McpStdioE2ETests(unittest.TestCase):
 
             env = os.environ.copy()
             env["VIDEO2AGENT_HOME"] = str(home_dir)
+            env["VIDEO2AGENT_NO_UPDATE_CHECK"] = "1"
+            env["USERPROFILE"] = env["HOME"] = str(tmp_dir)
             proc = subprocess.Popen(
                 [sys.executable, "-m", "video2agent", "mcp", "--home", str(home_dir)],
                 stdin=subprocess.PIPE,

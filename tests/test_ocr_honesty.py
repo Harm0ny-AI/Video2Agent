@@ -441,6 +441,7 @@ class OcrRuntimeCacheTests(unittest.TestCase):
 
         with patch.object(visual, "_OCR_LOCAL", threading.local()), \
                 patch.object(visual, "ocr_engine", return_value=("rapidocr", fake_engine)), \
+                patch.object(visual, "_load_custom_ocr_params", return_value=(True, {"Det.model_path": "det.onnx"})), \
                 patch.object(visual.os, "process_cpu_count", return_value=4, create=True):
             first = visual._engine_for_thread()
             self.assertIs(first, visual._engine_for_thread())
@@ -450,7 +451,7 @@ class OcrRuntimeCacheTests(unittest.TestCase):
                 "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             }},
-            {"config_path": "custom-ocr.yaml"},
+            {"params": {"Det.model_path": "det.onnx"}},
         ])
 
     def test_the_engine_is_rebuilt_when_the_config_file_changes(self):

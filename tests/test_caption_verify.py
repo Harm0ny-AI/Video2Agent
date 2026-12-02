@@ -127,11 +127,11 @@ class CaptionAudioVerifyTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "unknown")
         self.assertEqual(result["reason"], "script_differs")
 
-    def test_unselected_medium_is_not_loaded_as_a_fallback(self):
+    def test_cached_medium_is_available_as_a_fallback(self):
         with patch("video2agent.local_models.whisper_cache_state",
                    side_effect=lambda model: {"cached": model == "medium"}), \
              patch("video2agent.local_models.asr_runtime_available", return_value=True):
-            self.assertEqual(cached_asr_route(self.cfg), (True, None))
+            self.assertEqual(cached_asr_route(self.cfg), (True, "medium"))
 
     def test_configured_cached_model_is_preferred(self):
         self.cfg["asr_model"] = "small"

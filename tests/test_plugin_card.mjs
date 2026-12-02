@@ -203,6 +203,13 @@ function deep(node) {
   else out += (node.children || []).map(deep).join('')
   return out
 }
+function findByAttribute(node, attribute) {
+  if (!node || typeof node !== 'object') return []
+  if (Array.isArray(node)) return node.flatMap((child) => findByAttribute(child, attribute))
+  if (typeof node.type === 'function') return findByAttribute(node.type(node.props), attribute)
+  const own = Object.hasOwn(node.props || {}, attribute) ? [node] : []
+  return own.concat(findByAttribute(node.children, attribute))
+}
 const doneCard = captured.component({
   block: {
     call: { argsRaw: JSON.stringify({ command: 'overview' }) },
@@ -355,7 +362,16 @@ if (!statusEntry.component({ session: { id: 'session-a', running: true } })) thr
 
 const settingsEntry = (capturedSlots['settings.section'] || []).find((e) => e.spec.id === 'video2agent')
 if (!settingsEntry) throw new Error('settings section was not registered')
-const settingsText = deep(settingsEntry.component({}))
+const settingsTree = settingsEntry.component({})
+const settingsText = deep(settingsTree)
+const cloudCards = findByAttribute(settingsTree, 'data-vp-cloud')
+  .filter((card) => !Object.hasOwn(card.props, 'data-vp-env'))
+if (cloudCards.length !== 1) throw new Error('settings page must have one cloud card')
+const cloudText = deep(cloudCards[0])
+const keyHeading = cloudText.indexOf('获取 API Key')
+if (keyHeading === -1 || cloudText.indexOf('云端服务') <= keyHeading) {
+  throw new Error('the cloud card must show 获取 API Key before 云端服务')
+}
 for (const needle of ['Video2Agent', '单次处理上限', '链接预览缓存', '缓存到期删除', '缓存保留天数', '限制缓存容量', '缓存容量上限']) {
   if (!settingsText.includes(needle)) throw new Error('settings section missing: ' + needle)
 }
@@ -366,6 +382,46 @@ for (const gone of ['高级：Cookie 文件', '完成后停留', 'data-vp-cookie
   if (settingsText.includes(gone)) throw new Error('retired setting still rendered: ' + gone)
 }
 if (!settingsText.includes('自动保存')) throw new Error('UI settings must be auto-saved')
+
+{
+  const useState = React.useState
+  const useEffect = React.useEffect
+  const fetch = context.fetch
+  const legacy = { model: 'distil-large-v3', legacy: true }
+  let uninstallable = true
+  const requests = []
+  try {
+    React.useEffect = () => {}
+    React.useState = (init) => {
+      const [value, set] = useState(init)
+      if (!value?.asr || !Array.isArray(value.tiers)) return [value, set]
+      return [{ ...value, state: 'ready', tier: 'custom', custom: true, cached_models: [legacy],
+        asr: { selected: legacy.model, cached: true, uninstallable } }, set]
+    }
+    context.fetch = async (url, options) => {
+      requests.push([url, JSON.parse(options.body)])
+      return { json: async () => ({ ok: true, tier: 'custom', custom: true, cached_models: [legacy], asr: { selected: legacy.model } }) }
+    }
+    for (const allowed of [true, undefined, false]) {
+      uninstallable = allowed
+      const tree = settingsEntry.component({})
+      const button = findByAttribute(tree, 'data-vp-bili-btn').find((el) => deep(el.children) === '卸载')
+      if (!button || button.props.disabled !== (allowed === false)) throw new Error('ASR uninstall must respect cache ownership')
+      if (allowed !== true) continue
+      const select = findByAttribute(tree, 'onChange').find((el) => el.type === 'select' && deep(el.children).includes('已下载（旧版） · distil-large-v3'))
+      if (!select) throw new Error('cached legacy ASR model must be selectable')
+      select.props.onChange({ target: { value: 'legacy:distil-large-v3' } })
+      if (JSON.stringify(requests[0]) !== JSON.stringify(['/api/video2agent/models', { action: 'select', model: 'distil-large-v3' }])) {
+        throw new Error('legacy ASR choice must send the model ID')
+      }
+    }
+  } finally {
+    React.useState = useState
+    React.useEffect = useEffect
+    context.fetch = fetch
+  }
+}
+
 const bundleSettings = (capturedSlots['plugins.bundle.config'] || []).find((e) => e.spec.key === 'dsh-video2agent')
 if (!bundleSettings) throw new Error('plugin manager config page was not registered')
 if (!deep(bundleSettings.component({ view: 'summary' })).includes('云端 ASR/OCR')) throw new Error('plugin config summary missing')

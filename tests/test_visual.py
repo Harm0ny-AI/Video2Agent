@@ -1,6 +1,11 @@
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
+from PIL import Image
+
+from video2agent import visual
 from video2agent.visual import (
     _is_ocr_noise,
     attach_ocr,
@@ -12,6 +17,43 @@ from video2agent.visual import (
 
 
 class VisualTests(unittest.TestCase):
+    def test_custom_ocr_uses_rapidocr_params_and_falls_back_for_missing_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            image = root / "frame.png"
+            Image.new("RGB", (20, 20)).save(image)
+            config = root / "config.yaml"
+            det, rec = root / "det.onnx", root / "rec.onnx"
+            det.touch()
+            rec.touch()
+            config.write_text("Det: {model_path: det.onnx}\nRec: {model_path: rec.onnx}\n", encoding="utf-8")
+            engine = Mock(return_value=[])
+            constructor = Mock(return_value=engine)
+            with patch.object(visual, "ocr_engine", return_value=("rapidocr", constructor)):
+                self.assertEqual(visual.ocr_image(image, str(config)), [])
+                constructor.assert_called_once_with(params={"Det.model_path": str(det), "Rec.model_path": str(rec)})
+                rec.unlink()
+                for missing in (config, root / "missing.yaml"):
+                    with self.assertLogs(visual.__name__, level="WARNING"):
+                        self.assertEqual(visual.ocr_image(image, str(missing)), [])
+                self.assertEqual(constructor.call_count, 2)
+                self.assertNotIn("Det.model_path", constructor.call_args.kwargs["params"])
+                self.assertEqual(engine.call_count, 3)
+
+    def test_custom_ocr_config_falls_back_to_system_ocr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yaml"
+            config.write_text("Global: {}\n", encoding="utf-8")
+            image = Path(tmp) / "frame.png"
+            result = [{"text": "本地识别"}]
+            read = Mock(return_value=result)
+            with (
+                patch.object(visual, "ocr_engine", return_value=("os_ocr", read)),
+                self.assertLogs(visual.__name__, level="WARNING"),
+            ):
+                self.assertEqual(visual.ocr_image(image, str(config)), result)
+            read.assert_called_once_with(image)
+
     def test_unmeasured_text_returns_no_label(self):
         # `auto` ingest never OCRs, so text_coverage is unknown, not zero. Claiming a
         # label from an unmeasured field is how 91% of segments became `animation`.

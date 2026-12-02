@@ -639,6 +639,13 @@ window.__ModuleLoader__.load({
     let CLOUD_CACHE = SETTINGS_CACHE.cloud || null
     let CLOUD_DRAFT_CACHE = SETTINGS_CACHE.cloudDraft || null
     let MODELS_CACHE = SETTINGS_CACHE.models || null
+    const legacyAsrChoices = (models) => (models?.cached_models || []).filter((model) =>
+      model.legacy && !(models.tiers || []).some((tier) => tier.model === model.model))
+    const asrChoice = (models) => {
+      const legacy = legacyAsrChoices(models).find((model) =>
+        model.model === models.asr?.selected || (model.path && model.path === models.asr?.path))
+      return legacy ? 'legacy:' + legacy.model : models?.tier || 'custom'
+    }
     let BILI_CACHE = SETTINGS_CACHE.bili || null
     function persistSettingsCache(patch) {
       Object.assign(SETTINGS_CACHE, patch)
@@ -2388,7 +2395,7 @@ window.__ModuleLoader__.load({
       const [cloudKey, setCloudKey] = React.useState('')
       const [cloudBusy, setCloudBusy] = React.useState('')
       const [models, setModels] = React.useState(() => MODELS_CACHE || { state: 'loading', asr: { selected: 'sensevoice', cached: false }, tiers: [], tier: 'fast' })
-      const [modelChoice, setModelChoice] = React.useState(() => MODELS_CACHE?.tier || 'fast')
+      const [modelChoice, setModelChoice] = React.useState(() => MODELS_CACHE ? asrChoice(MODELS_CACHE) : 'fast')
       const [modelCustom, setModelCustom] = React.useState(() => (MODELS_CACHE && MODELS_CACHE.custom && MODELS_CACHE.asr && MODELS_CACHE.asr.selected) || '')
       const [modelBusy, setModelBusy] = React.useState(false)
       const [ocrCustomMode, setOcrCustomMode] = React.useState(() => !!(MODELS_CACHE && MODELS_CACHE.ocr && MODELS_CACHE.ocr.selected === 'custom'))
@@ -2428,7 +2435,7 @@ window.__ModuleLoader__.load({
             if (!alive) return
             setModels({ ...d, state: 'ready' })
             const selected = d.asr?.selected || 'sensevoice'
-            setModelChoice(d.tier || 'custom')
+            setModelChoice(asrChoice(d))
             setModelCustom(d.custom ? selected : '')
             setOcrCustomMode(!!(d.ocr && d.ocr.selected === 'custom'))
             setOcrConfig((d.ocr && d.ocr.config_path) || '')
@@ -2437,11 +2444,23 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [])
       const localAsr = models.asr || {}
+      const legacyAsr = legacyAsrChoices(models)
       const asrDisabled = localAsr.runtime_available === false
       const asrUsable = localAsr.usable ?? (!asrDisabled && !!localAsr.cached)
       const modelValue = modelChoice === 'custom'
         ? modelCustom.trim()
         : ((models.tiers || []).find((tier) => tier.id === modelChoice) || {}).model || localAsr.selected
+      const applyDownloadedModel = (data, chosen) => {
+        if (data.asr) {
+          setModels({ ...data, state: 'ready', error: '' })
+          setModelChoice(asrChoice(data))
+        } else {
+          setModels((m) => ({ ...m, asr: {
+            ...m.asr, selected: data.model || chosen, cached: true, usable: true,
+            uninstallable: undefined, bytes: data.bytes || 0, path: data.path,
+          }, error: '' }))
+        }
+      }
       const enableAsr = async () => {
         setModelBusy(true)
         try {
@@ -2472,7 +2491,7 @@ window.__ModuleLoader__.load({
           })
           const data = await response.json().catch(() => null)
           if (!data || data.ok === false) throw new Error((data && data.error && data.error.message) || '下载失败')
-          setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: data.model, cached: true, usable: true, bytes: data.bytes || 0, path: data.path }, error: '' }))
+          applyDownloadedModel(data, localAsr.selected)
         } catch (e) {
           setModels((m) => ({ ...m, error: String((e && e.message) || e) }))
         } finally {
@@ -2492,7 +2511,7 @@ window.__ModuleLoader__.load({
           const data = await response.json().catch(() => null)
           if (!data || data.ok === false) throw new Error((data && data.error && data.error.message) || '保存失败')
           setModels({ ...data, state: 'ready', error: '' })
-          setModelChoice(data.tier || 'custom')
+          setModelChoice(asrChoice(data))
           setModelCustom(data.custom ? ((data.asr && data.asr.selected) || chosen) : '')
           if (download && data.asr?.runtime_available !== false && !data.asr?.cached) {
             const dlResponse = await fetch('/api/video2agent/models', {
@@ -2502,7 +2521,7 @@ window.__ModuleLoader__.load({
             })
             const dl = await dlResponse.json().catch(() => null)
             if (!dl || dl.ok === false) throw new Error((dl && dl.error && dl.error.message) || '下载失败')
-            setModels((m) => ({ ...m, asr: { ...(m.asr || {}), selected: dl.model || chosen, cached: true, usable: true, bytes: dl.bytes || 0, path: dl.path }, error: '' }))
+            applyDownloadedModel(dl, chosen)
           }
         } catch (e) {
           setModels((m) => ({ ...m, error: String((e && e.message) || e) }))
@@ -2524,6 +2543,7 @@ window.__ModuleLoader__.load({
           const data = await response.json().catch(() => null)
           if (!data || data.ok === false) throw new Error((data && data.error && data.error.message) || '卸载失败')
           setModels({ ...data, state: 'ready', error: '' })
+          setModelChoice(asrChoice(data))
         } catch (e) {
           setModels((m) => ({ ...m, error: String((e && e.message) || e) }))
         } finally {
@@ -2915,7 +2935,7 @@ window.__ModuleLoader__.load({
       const ocrSource = cloudUnknown ? '未知' : (ocrCloud ? '云端' : '本地')
       // The same Key-store error came from both the status read and a failed save;
       // render it once instead of stacking two identical red lines.
-      const keyErrorMessage = cloud.key_error && cloud.key_error.message ? String(cloud.key_error.message) : ''
+      const keyErrorMessage = cloud.key_error ? String(cloud.key_error.message || '保存的 Key 无法解密，请重新保存。') : ''
       const ocrLocal = models.ocr || {}
       const ocrLocalAvailable = models.state === 'ready' && !!ocrLocal.available
       const ocrBuiltinLabel = ocrLocalAvailable
@@ -2961,11 +2981,8 @@ window.__ModuleLoader__.load({
           h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '国内站注册可获得赠金'),
           cloud.source === 'env' ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '当前使用的是系统环境中的 Key。') : null,
           cloud.testMessage ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, cloud.testMessage) : null,
-          cloud.key_error ? h('div', { 'data-vp-warn': 'err', style: { marginTop: '6px' } }, cloud.key_error.message || '保存的 Key 无法解密，请重新保存。') : null,
-          cloud.error ? h('div', { 'data-vp-warn': 'err', style: { marginTop: '6px' } }, cloud.error) : null
-        ),
-        h('div', { 'data-vp-cloud': '' },
-          h('div', { 'data-vp-bili-head': '' },
+          keyErrorMessage ? h('div', { 'data-vp-warn': 'err', role: 'alert', style: { marginTop: '6px' } }, keyErrorMessage) : null,
+          h('div', { 'data-vp-bili-head': '', style: { borderTop: '1px solid var(--vp-accent-line)', marginTop: '14px', paddingTop: '14px' } },
             h('span', { 'data-vp-bili-title': '' }, '云端服务'),
             h('span', { 'data-vp-bili-state': '' }, '兼容 OpenAI 接口')
           ),
@@ -3043,12 +3060,15 @@ window.__ModuleLoader__.load({
                   disabled: models.state !== 'ready' || modelBusy,
                   style: { width: '100%', marginTop: '6px', padding: '7px 9px', borderRadius: '9px' },
                   onChange: (e) => {
-                    const tier = (models.tiers || []).find((t) => t.id === e.target.value)
-                    setModelChoice(e.target.value)
-                    if (tier) selectModel(tier.model)
+                    const choice = e.target.value
+                    const tier = (models.tiers || []).find((t) => t.id === choice)
+                    const legacy = legacyAsr.find((m) => 'legacy:' + m.model === choice)
+                    if (tier || legacy) selectModel((tier || legacy).model)
+                    else setModelChoice(choice)
                   },
                 },
                   (models.tiers || []).map((t) => h('option', { key: t.id, value: t.id }, t.label + ' · ' + t.model + ' · ' + t.size + (t.cpu_short ? ' · ' + t.cpu_short : ''))),
+                  legacyAsr.map((m) => h('option', { key: 'legacy:' + m.model, value: 'legacy:' + m.model }, `已下载（旧版） · ${m.model}`)),
                   h('option', { value: 'custom' }, '高级：自定义模型 ID / 本地路径')
                 ),
                 modelChoice === 'custom' ? h('div', null,
@@ -3076,7 +3096,7 @@ window.__ModuleLoader__.load({
                         : '当前：读取中…'),
                   h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || asrUsable, onClick: asrDisabled ? enableAsr : downloadModel },
                     asrDisabled ? (modelBusy ? '正在准备…' : '启用本地识别并下载模型') : (modelBusy ? '下载中…' : asrUsable ? '已下载' : '下载并加载')),
-                  h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || !(models.asr && models.asr.cached) || !!models.custom, onClick: uninstallModel }, '卸载')
+                  h('button', { 'data-vp-bili-btn': '', disabled: models.state !== 'ready' || modelBusy || !(models.asr && models.asr.cached) || models.asr?.uninstallable === false, onClick: uninstallModel }, '卸载')
                 )
               ),
           h('div', { 'data-vp-bili-head': '', style: { marginTop: '14px' } },

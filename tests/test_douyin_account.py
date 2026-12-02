@@ -22,7 +22,8 @@ class DouyinLogoutTests(unittest.TestCase):
         self.profile.mkdir(parents=True)
         (self.profile / "state").touch()
         self.assertTrue(login_status(self.cfg)["logged_in"])
-        self.handle = start_ui_server(self.cfg, open_browser=False, lang="en")
+        with patch("video2agent.update_check.maybe_refresh_update_cache_async"):
+            self.handle = start_ui_server(self.cfg, open_browser=False, lang="en")
         self.addCleanup(self.handle.close)
 
     def logout(self):

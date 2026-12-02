@@ -3768,7 +3768,7 @@ export function apply(ctx, config) {
             let incoming = null
             try { incoming = JSON.parse(body || '{}') } catch { incoming = null }
             const action = String((incoming && incoming.action) || '')
-            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr', 'enable-asr', 'setup-local-asr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
+            if (!incoming || !['select', 'download', 'uninstall', 'select-ocr', 'uninstall-ocr', 'enable-asr', 'setup-local-asr'].includes(action)) return sendJson(res, 400, { error: 'invalid model action' })
             if (action === 'setup-local-asr') {
               const result = await setupLocalAsr(incoming.model)
               return sendJson(res, result.ok ? 200 : 502, result)
@@ -3778,10 +3778,10 @@ export function apply(ctx, config) {
               return sendJson(res, result.ok ? 200 : 502, result)
             }
             let argv
-            if (action === 'select-ocr') {
+            if (action === 'select-ocr' || action === 'uninstall-ocr') {
               const configPath = String(incoming.ocr_config || '').trim()
               if (configPath.length > 500 || /[\u0000-\u001f]/.test(configPath)) return sendJson(res, 400, { error: 'invalid ocr config' })
-              argv = ['models', 'select-ocr', '--ocr-config', configPath, '--json']
+              argv = ['models', action, '--ocr-config', configPath, '--json']
             } else {
               const model = String(incoming.model || '').trim()
               if (!model || model.length > 300 || model.startsWith('-') || /[\u0000-\u001f]/.test(model)) {

@@ -234,11 +234,13 @@ class FastAsrTest(unittest.TestCase):
             self.assertEqual(out["tier"], "fast")
             self.assertEqual(out["asr"]["extra"], "fast-asr")
             self.assertTrue(out["asr"]["usable"])
-            state.assert_called_once_with(self.cfg.home, "sensevoice-int8")
+            state.assert_any_call(self.cfg.home, "sensevoice-int8")
+            self.assertEqual([model["model"] for model in out["cached_models"] if not model["legacy"]],
+                             list(fast_asr.FAST_ASR_SPECS))
             self.assertEqual(local_models.download(self.cfg, "sensevoice-small"), {"ok": True})
             download.assert_called_once_with(self.cfg, "sensevoice-small")
             self.assertFalse(local_models.asr_capability("small")["usable"])
-            whisper.assert_called_once_with("small")
+            self.assertEqual(whisper.call_args.args, ("small",))
 
     def test_whisper_turbo_uses_int8_files_and_accepts_multilingual_hints(self):
         path = self.root / "whisper-turbo-int8"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-03)
+
+- **Restrained update notifications and one-step upgrades for MCP users.** Checks for new releases quietly in the background (cached for 24 hours), mentions an available update at most once per version after answering your question, supports consent-gated upgrades from MCP (`video_settings(action="upgrade")`) and the local Settings page, and shows a copyable refresh command for temporary `uvx` sessions.
+- **Automatic Skill refresh for existing clients.** When Video2Agent starts or upgrades, any companion `SKILL.md` you already installed for DSH, Antigravity, Codex, or Claude Code stays up to date automatically without creating folders for clients you do not use.
+- **Seamless compatibility and cleanup for previously downloaded local models.** Existing local speech models (such as `small`, `base`, `medium`, `large-v3`, `distil-large-v3`, and custom downloaded models) remain discoverable, usable, and safely uninstallable after upgrading, while user-owned local directories remain protected. Previously configured custom on-screen text reading models also keep working across upgrades, fall back gracefully if files are missing, and can be reset or removed cleanly.
+- **Cleaner DSH Settings layout.** Combines the API Key and Cloud Service sections into a single unified card in the same order without adding or removing any settings.
+
 ## 0.5.0 (2026-12-03)
 
 - **Built-in on-screen text reading out of the box.** Windows and macOS now read text from video frames using the system's built-in text recognition with no extra download required, while keeping optional high-accuracy local and cloud recognition available in Settings.

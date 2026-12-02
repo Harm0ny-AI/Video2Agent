@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -15,6 +16,8 @@ from PIL import Image
 from .errors import OcrFailed
 from .os_ocr import os_ocr_available, os_ocr_image
 from .text import normalize_text, tokens_for_search
+
+_LOG = logging.getLogger(__name__)
 
 
 def _sigmoid(x: float) -> float:
@@ -94,6 +97,44 @@ def _engine_key(config_path: str | None) -> str:
         return f"{path}::missing"
 
 
+def _custom_ocr_model_paths(config_path: str) -> dict[str, str] | None:
+    """Read model paths from a legacy YAML, including references to missing files."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        path = Path(config_path).expanduser()
+        if not path.is_file():
+            return None
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        params = {}
+        for section in ("Det", "Rec", "Cls"):
+            settings = data.get(section)
+            value = settings.get("model_path") if isinstance(settings, dict) else None
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str):
+                return None
+            model = Path(value).expanduser()
+            params[f"{section}.model_path"] = str(model if model.is_absolute() else path.absolute().parent / model)
+        return params
+    except (OSError, UnicodeError, ValueError, RuntimeError, yaml.YAMLError):
+        return None
+
+
+def _load_custom_ocr_params(config_path: str) -> tuple[bool, dict[str, Any] | None]:
+    params = _custom_ocr_model_paths(config_path)
+    try:
+        if params is not None and all(Path(model).is_file() for model in params.values()):
+            return True, params
+    except (OSError, ValueError):
+        pass
+    return False, None
+
+
 def _engine_for_thread(config_path: str | None = None, *, backend=None):
     # RapidOCR mutates detector postprocess state; one engine per worker thread
     # avoids silent empty results under concurrent OCR. Cache per config path so
@@ -103,17 +144,29 @@ def _engine_for_thread(config_path: str | None = None, *, backend=None):
         engines = {}
         _OCR_LOCAL.engines = engines
     kind, cls = ocr_engine() if backend is None else backend
-    if config_path is not None and (cls is None or kind == "os_ocr"):
-        raise OcrFailed("自定义文字识别需要 RapidOCR。")
     if cls is None:
         raise OcrFailed("未安装本地 OCR")
+    if kind == "os_ocr":
+        if config_path:
+            _LOG.warning("Using system OCR because custom OCR requires RapidOCR")
+        return cls
+    params = None
+    if config_path:
+        valid, params = _load_custom_ocr_params(config_path)
+        if not valid:
+            _LOG.warning("Using built-in OCR because the custom configuration or its models could not be loaded: %s", config_path)
+            config_path = None
+        else:
+            config_path = str(Path(config_path).expanduser())
     key = (cls, f"{kind}::{_engine_key(config_path)}")
     engine = engines.get(key)
     if engine is None:
-        try:
-            if config_path:
-                engine = cls(config_path=config_path)
-            elif kind == "rapidocr":
+        if config_path and kind == "rapidocr":
+            engine = cls(params=params)
+        elif config_path:
+            engine = cls(config_path=config_path)
+        elif kind == "rapidocr":
+            try:
                 # Detection, orientation and recognition each own an ONNX session.
                 # Letting each frame worker open default-sized thread pools
                 # oversubscribes the CPU even when there are only two workers.
@@ -122,13 +175,9 @@ def _engine_for_thread(config_path: str | None = None, *, backend=None):
                     "EngineConfig.onnxruntime.intra_op_num_threads": max(1, min(4, available_cpus // 2)),
                     "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                 })
-            else:
+            except TypeError:
                 engine = cls()
-        except TypeError:
-            # rapidocr 3.x has no legacy config_path argument; a custom YAML model
-            # still requires rapidocr-onnxruntime (Python 3.11/3.12).
-            if config_path:
-                raise OcrFailed("自定义 OCR 模型配置需要 rapidocr-onnxruntime（Python 3.11/3.12）") from None
+        else:
             engine = cls()
         engines[key] = engine
     return engine
@@ -171,10 +220,10 @@ def ocr_image(path: str | Path, config_path: str | None = None) -> list[dict[str
         raise OcrFailed("未安装本地 OCR")
     try:
         backend = ocr_engine()
-        kind, read = backend
-        if kind == "os_ocr" and config_path is None:
-            return read(path)
+        kind, _ = backend
         engine = _engine_for_thread(config_path, backend=backend)
+        if kind == "os_ocr":
+            return engine(path)
         with Image.open(path) as im:
             im = im.convert("RGB")
             im.thumbnail((1024, 1024), Image.Resampling.BILINEAR)

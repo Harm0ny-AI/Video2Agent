@@ -6,7 +6,8 @@ from typing import Any
 
 from .util import Video2AgentError, ensure_dir
 
-VALID_SKILL_TARGETS = ("dsh", "antigravity", "codex", "claude", "all")
+_GLOBAL_SKILL_TARGETS = ("dsh", "antigravity", "codex", "claude")
+VALID_SKILL_TARGETS = (*_GLOBAL_SKILL_TARGETS, "all")
 
 
 def skill_source(variant: str = "dsh") -> Path:
@@ -99,7 +100,7 @@ def setup_skills(
     if chosen == "dsh" and home_dir is None:
         return setup_dsh(project=project, force=force, cwd=cwd)
 
-    targets = ["dsh", "antigravity", "codex", "claude"] if chosen == "all" else [chosen]
+    targets = _GLOBAL_SKILL_TARGETS if chosen == "all" else (chosen,)
     installed: list[dict[str, str]] = []
     seen_paths: set[Path] = set()
     for t in targets:
@@ -127,3 +128,27 @@ def setup_skills(
         "scope": "project" if project else "global",
         "next": next_msg,
     }
+
+
+def refresh_installed_skills(*, home_dir: str | Path | None = None) -> dict[str, Any]:
+    updated: list[str] = []
+    unchanged: list[str] = []
+    skipped: list[str] = []
+    for target in _GLOBAL_SKILL_TARGETS:
+        dest = skill_target(target, home_dir=home_dir)
+        if not (dest / "SKILL.md").is_file():
+            skipped.append(target)
+            continue
+        variant = "dsh" if target == "dsh" else "mcp"
+        source = skill_source(variant)
+        for file in source.rglob("*"):
+            if not file.is_file():
+                continue
+            installed = dest / file.relative_to(source)
+            if not installed.is_file() or installed.read_bytes() != file.read_bytes():
+                install_skill(dest, force=True, variant=variant)
+                updated.append(target)
+                break
+        else:
+            unchanged.append(target)
+    return {"ok": True, "updated": updated, "unchanged": unchanged, "skipped": skipped}

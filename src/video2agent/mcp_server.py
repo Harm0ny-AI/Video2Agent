@@ -20,8 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__
-from .config import Config, doctor, load_config
+from . import __version__, setup, update_check
+from .config import Config, default_home, doctor, load_config
 from .util import Video2AgentError, json_dumps, parse_time_ms
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -55,7 +55,9 @@ _SERVER_INSTRUCTIONS = (
     "(5) video_evidence / video_frames (sheet=true for ranges) only when visual inspection is needed; cite exact HH:MM:SS timecodes. "
     "Local speech models: sensevoice (default), parakeet-v3, whisper-turbo, firered-asr, or a custom model. "
     "Follow setup_hint when speech recognition is missing. Only install local speech recognition or open Settings "
-    "after the user explicitly agrees. Use the open-settings prompt for Settings."
+    "after the user explicitly agrees. Use the open-settings prompt for Settings. "
+    "For update_hint, answer first, mention the new version briefly at the end, and only call "
+    "video_settings(action='upgrade') after the user agrees."
 )
 _SETTINGS_SECTIONS = ("environment", "cloud", "models", "accounts", "preferences")
 
@@ -701,6 +703,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "Inspect or update non-secret Video2Agent settings (cloud ASR/OCR switches, local speech model, "
                 "Douyin search toggle, cache policy), download/uninstall local models, clean expired media cache, "
                 "or launch Settings (action='open_ui') after the user agrees. "
+                "Use check_update to check for a new version and upgrade only after the user agrees. "
                 "setup_local_asr installs the local speech runtime if needed and downloads the selected model "
                 "in one step (fresh default: sensevoice, ~229 MB). Call ONLY after the user explicitly chooses local installation."
             ),
@@ -709,7 +712,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get", "set", "open_ui", "setup_local_asr", "download_model", "uninstall_model", "clean_cache"],
+                        "enum": [
+                            "get", "set", "open_ui", "setup_local_asr", "download_model",
+                            "uninstall_model", "uninstall_ocr", "clean_cache", "check_update", "upgrade",
+                        ],
                         "default": "get",
                     },
                     "cloud_asr": {"type": "boolean"},
@@ -797,12 +803,14 @@ class McpServer:
         cookies: str | None = None,
         out_stream: Any = None,
         tool_handlers: dict[str, Any] | None = None,
+        enable_update_check: bool = False,
     ) -> None:
         self.home = home
         self.cookies = cookies
         self._out_stream = out_stream
         self._write_lock = threading.Lock()
         self._custom_handlers = dict(tool_handlers or {})
+        self._enable_update_check = enable_update_check
         self._ui_handle: Any = None
 
     def close(self) -> None:
@@ -1046,10 +1054,38 @@ class McpServer:
         with contextlib.redirect_stdout(sys.stderr):
             try:
                 if name == "video_ingest" and name not in self._custom_handlers:
-                    return handler(arguments, progress_token=progress_token)
-                return handler(arguments)
+                    result = handler(arguments, progress_token=progress_token)
+                else:
+                    result = handler(arguments)
             except Exception as exc:  # noqa: BLE001
                 return _tool_error(exc)
+
+        update_action = name == "video_settings" and str(arguments.get("action")).strip() in ("upgrade", "check_update")
+        if self._enable_update_check and not update_action and not result.get("isError"):
+            try:
+                self._attach_update_hint(result)
+            except Exception:  # noqa: BLE001 - never disrupt a tool response
+                pass
+        return result
+
+    def _attach_update_hint(self, result: dict[str, Any]) -> None:
+        for block in result.get("content", []):
+            if block.get("type") != "text":
+                continue
+            try:
+                payload = json.loads(block["text"])
+            except (ValueError, TypeError, KeyError):
+                continue
+            if not isinstance(payload, dict) or payload.get("ok") is False:
+                continue
+            hint = update_check.consume_update_hint(self._update_home())
+            if hint is not None:
+                payload["update_hint"] = hint
+                block["text"] = json_dumps(payload, indent=None)
+            return
+
+    def _update_home(self) -> Path:
+        return Path(self.home).expanduser().resolve() if self.home else default_home()
 
     def _builtin_handlers(self) -> dict[str, Any]:
         return {
@@ -1715,6 +1751,7 @@ class McpServer:
         return {
             "ok": True,
             "environment_ok": bool(doc.get("required_ok")),
+            "update": update_check.read_update_status(cfg.home),
             "cloud": cloud.status(cfg),
             "models": web_ui._safe_models_status(cfg),
             "ui_settings": read_ui_settings(cfg),
@@ -1736,6 +1773,13 @@ class McpServer:
         action = str(args.get("action") or "get").strip()
         if action == "get":
             return _tool_ok(_redact_payload(self._settings_snapshot(cfg)))
+        if action == "check_update":
+            return _tool_ok(update_check.check_for_update(cfg.home, force=True))
+        if action == "upgrade":
+            result = update_check.perform_upgrade(cfg)
+            return _tool_ok(result) if result["ok"] else _tool_error(
+                Video2AgentError("E_UPGRADE", result["message"]),
+            )
 
         if action == "open_ui":
             open_browser = _bool_arg(args, "open_browser", True)
@@ -1808,6 +1852,9 @@ class McpServer:
             res = local_models.uninstall(cfg, model)
             return _tool_ok(_redact_payload(res))
 
+        if action == "uninstall_ocr":
+            return _tool_ok(_redact_payload(local_models.uninstall_ocr(cfg)))
+
         if action == "clean_cache":
             res = web_ui._clean_cache(cfg, dry_run=False)
             return _tool_ok(_redact_payload(res))
@@ -1840,8 +1887,17 @@ def serve(*, home: str | None = None, cookies: str | None = None) -> int:
     except (AttributeError, ValueError):
         pass
 
-    server = McpServer(home=home, cookies=cookies, out_stream=proto_out)
+    server = McpServer(home=home, cookies=cookies, out_stream=proto_out, enable_update_check=True)
+
+    def refresh_on_startup() -> None:
+        with contextlib.suppress(Exception):
+            setup.refresh_installed_skills()
+        with contextlib.suppress(Exception):
+            update_check.maybe_refresh_update_cache_async(server._update_home())
+
     try:
+        with contextlib.suppress(RuntimeError):
+            threading.Thread(target=refresh_on_startup, name="video2agent-mcp-refresh", daemon=True).start()
         while True:
             line = sys.stdin.readline()
             if not line:
