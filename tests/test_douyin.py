@@ -69,6 +69,8 @@ class DouyinParseTests(unittest.TestCase):
         urls = douyin.play_urls(item)
         self.assertTrue(urls[0].startswith("https://aweme.snssdk.com/aweme/v1/play/"))
         self.assertIn("video_id=v0d00fg", urls[0])
+        self.assertIn("ratio=720p", urls[0])
+        self.assertIn("ratio=1080p", urls[1])
         self.assertIn("playwm", urls[-1])
         self.assertEqual(len(urls), len(set(urls)))
 

@@ -207,11 +207,14 @@ def status(cfg: Config, model: str | None = None) -> dict[str, Any]:
     config_path = str(cfg.get("ocr_local_config") or "")
     engine_package, _ = ocr_engine()
     system = os_ocr_info() if engine_package == "os_ocr" else {}
-    zero_install = bool(system.get("available"))
+    system_available = bool(system.get("available"))
+    zero_install = system_available or engine_package == "lite_ocr"
     if engine_package == "os_ocr":
         engine_package = system.get("engine", "")
-    ocr_name = {"windows_ocr": "Windows OCR", "apple_vision": "Apple Vision"}.get(engine_package, "RapidOCR")
-    ocr_model = "System Built-in" if zero_install else ("PP-OCRv6" if engine_package == "rapidocr" else "PP-OCRv4")
+    ocr_name = {"windows_ocr": "Windows OCR", "apple_vision": "Apple Vision", "lite_ocr": "Built-in OCR"}.get(
+        engine_package, "RapidOCR",
+    )
+    ocr_model = "System Built-in" if system_available else ("PP-OCRv6" if engine_package == "rapidocr" else "PP-OCRv4")
     distribution = "rapidocr-onnxruntime" if engine_package == "legacy" else engine_package
     return {
         "ok": True,

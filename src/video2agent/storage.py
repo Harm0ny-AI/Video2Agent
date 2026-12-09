@@ -8,7 +8,8 @@ from typing import Any
 
 from .config import Config
 from .db import Database, media_lock_path, media_state
-from .util import now_iso, pid_alive, try_file_lock
+from .ingest_jobs import try_claim
+from .util import now_iso, pid_alive
 
 
 def dir_size(path: str | Path) -> int:
@@ -145,7 +146,7 @@ def _active_media_ids(db: Database, video_id: str | None = None) -> set[str]:
 
 def purge_video(cfg: Config, db: Database, video_id: str, *, reason: str = "expiry") -> dict[str, Any]:
     """Delete one cache entry: media, derived files, cover and all DB rows."""
-    with try_file_lock(media_lock_path(cfg.home, video_id)) as acquired:
+    with try_claim(media_lock_path(cfg.home, video_id)) as acquired:
         if not acquired:
             return _busy_release(db.get_video(video_id) or {}, video_id, reason)
         return _purge_video(cfg, db, video_id, reason=reason)
@@ -219,7 +220,7 @@ def release_media(cfg: Config, db: Database, video_id: str, *, reason: str = "ex
     rows stay, and anything that needs pixels says the media must be fetched
     again.
     """
-    with try_file_lock(media_lock_path(cfg.home, video_id)) as acquired, db.conn:
+    with try_claim(media_lock_path(cfg.home, video_id)) as acquired, db.conn:
         if not acquired:
             return _busy_release(db.get_video(video_id) or {}, video_id, reason)
         # A running rebuild registers its video ID before touching these cache

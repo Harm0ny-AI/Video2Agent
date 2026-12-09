@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import math
 import os
@@ -24,6 +23,7 @@ from typing import Any
 
 from . import __version__
 from .config import doctor, doctor_next_step, load_config, save_config
+from .ingest_jobs import check_canceled
 from .links import extract_bvid, extract_ref
 from .util import (
     Video2AgentError,
@@ -31,6 +31,7 @@ from .util import (
     format_timecode,
     human_bytes,
     json_dumps,
+    now_iso,
     parse_time_ms,
     spawn_detached,
 )
@@ -646,7 +647,7 @@ def _make_parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true")
     i.add_argument("--reselect-ocr", action="store_true",
                    help="On --force, pick new OCR frames instead of reusing the saved anchors")
-    i.add_argument("--detach", action="store_true", help="Run in a detached worker")
+    i.add_argument("--detach", "--bg", action="store_true", help="Run in a detached worker")
     # Explicit confirmation that this source was chosen by the user (the card sends
     # it). Without it, ingesting a video that a discover just offered is refused.
     i.add_argument("--confirm-token", default="",
@@ -863,27 +864,29 @@ def _run_ingest(args: argparse.Namespace, cfg: Any) -> dict[str, Any]:
     }
     with Database(cfg.db_path) as db:
         job = db.create_job("ingest", args.source, options=options)
-        db.update_job(job, state="running", stage="queued", pid=None if args.detach else os.getpid(),
-                      started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        db.update_job(job, stage="queued", pid=None if args.detach else os.getpid())
     if args.detach:
         env = os.environ.copy()
         env["VIDEO2AGENT_HOME"] = str(cfg.home)
         log = cfg.logs_dir / f"{job}.log"
-        pid = spawn_detached(
-            [sys.executable, "-m", "video2agent", "worker", job, "--home", str(cfg.home)]
-            + (["--cookies", str(cfg.get("cookies_file"))] if cfg.get("cookies_file") else []),
-            log_path=log,
-            env=env,
-            cwd=Path.cwd(),
-        )
-        with Database(cfg.db_path) as db:
-            db.update_job(job, pid=pid)
-        return {"ok": True, "job_id": job, "state": "running", "log": str(log), "pid": pid}
-    # A foreground ingest must respect the same one-at-a-time rule as a detached
-    # worker; otherwise `video2agent ingest` in a terminal walks straight past the queue
-    # and thrashes with a background job.
-    with _ingest_slot(cfg, job):
-        return _run_job(job, cfg)
+        try:
+            pid = spawn_detached(
+                [sys.executable, "-m", "video2agent", "worker", job, "--home", str(cfg.home)]
+                + (["--cookies", str(cfg.get("cookies_file"))] if cfg.get("cookies_file") else []),
+                log_path=log,
+                env=env,
+                cwd=Path.cwd(),
+            )
+        except Exception as exc:
+            with Database(cfg.db_path) as db:
+                db.update_job(job, state="failed", stage="failed", error_code="E_WORKER_LOST",
+                              error_message="Could not start video processing.", finished_at=now_iso())
+            raise Video2AgentError("E_WORKER_LOST", "Could not start video processing.") from exc
+        with Database(cfg.db_path) as db, db.conn:
+            # The worker owns the mirror. Recording the PID does not change its contents.
+            db.conn.execute("UPDATE jobs SET pid=? WHERE id=?", [pid, job])
+        return {"ok": True, "job_id": job, "state": "queued", "log": str(log), "pid": pid}
+    return _run_job(job, cfg)
 
 
 def _run_job(job_id: str, cfg: Any) -> dict[str, Any]:
@@ -903,13 +906,8 @@ def _run_job(job_id: str, cfg: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
 
-    def progress(stage: str, pct: float, msg: str) -> None:
-        _raise_if_canceled(cfg, job_id)
-        with Database(cfg.db_path) as db:
-            db.update_job(job_id, state="running", stage=stage, progress=pct, message=msg)
-
     try:
-        _raise_if_canceled(cfg, job_id)
+        check_canceled(cfg.home, job_id)
         result = analyze(
             cfg, source,
             profile=options.get("profile", "standard"),
@@ -918,7 +916,6 @@ def _run_job(job_id: str, cfg: Any) -> dict[str, Any]:
             collection=options.get("collection"),
             force=bool(options.get("force", False)),
             job_id=job_id,
-            progress=progress,
             reselect_ocr=bool(options.get("reselect_ocr", False)),
         )
         video_id = result.get("video_id")
@@ -942,23 +939,6 @@ def _run_job(job_id: str, cfg: Any) -> dict[str, Any]:
                 db.update_job(job_id, state="failed", stage="failed", progress=0.0, error_code=code,
                               error_message=str(e), message=code + ': ' + str(e), remedy=remedy,
                               finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            # A failed analysis must not leave the video stuck in "analyzing":
-            # overview/list/require_ready would treat it as still working and
-            # gc could see it as idle. The job row carries the video id once
-            # analyze() reached its upsert, so read it back instead of relying
-            # on the success-only local variable.
-            try:
-                current = db.get_job(job_id) or {}
-                stuck_vid = current.get("video_id")
-                if stuck_vid:
-                    live = db.get_video(stuck_vid) or {}
-                    # Never downgrade a video that already finished: a cancel that
-                    # arrived after ready (or a stale lock) must not make it
-                    # unreadable via require_ready.
-                    if live.get("status") in ("analyzing", "new", "queued", "running", "ingesting"):
-                        db.update_video(stuck_vid, status="canceled" if code == "E_CANCELED" else "failed")
-            except Exception:
-                pass
         raise
 
 
@@ -977,154 +957,12 @@ def _cookie_overrides(args: argparse.Namespace) -> dict[str, Any] | None:
     return {"cookies_file": str(path)}
 
 
-def _cancel_marker(cfg: Any, job_id: str) -> Path:
-    return cfg.home / "jobs" / f"{job_id}.cancel"
-
-
-def _raise_if_canceled(cfg: Any, job_id: str) -> None:
-    if _cancel_marker(cfg, job_id).exists():
-        raise Video2AgentError("E_CANCELED", "任务已取消", "重新开始即可；已生成的部分不会标记为完成。")
-
-
-def _mark_canceled(cfg: Any, job_id: str) -> None:
-    try:
-        with Database(cfg.db_path) as db:
-            job = db.get_job(job_id)
-            if not job or job.get("state") in ("ready", "failed", "canceled"):
-                return
-            db.update_job(
-                job_id, state="canceled", stage="canceled", progress=0.0,
-                message="已取消", finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            )
-            # A canceled job must not leave its video stuck in analyzing (gc
-            # skips analyzing, so it would never be reclaimed).
-            if job.get("video_id"):
-                live = db.get_video(job["video_id"]) or {}
-                if live.get("status") in ("analyzing", "new", "queued", "running", "ingesting"):
-                    db.update_video(job["video_id"], status="canceled")
-    except Exception:  # noqa: BLE001 - cancellation must not hide the original error
-        pass
-
-
-def _fail_orphaned_job(cfg: Any, lock: Path) -> None:
-    """A stale lock means its worker died; close the job it left behind."""
-    try:
-        parts = lock.read_text(encoding="ascii", errors="replace").split()
-    except OSError:
-        return
-    if len(parts) < 2:
-        return
-    job_id = parts[1]
-    if not job_id.startswith("job_"):
-        return
-    try:
-        with Database(cfg.db_path) as db:
-            job = db.get_job(job_id)
-            if not job or job.get("state") in ("ready", "failed", "canceled"):
-                return
-            db.update_job(job_id, state="failed", stage="failed", progress=0.0,
-                          error_code="E_WORKER_LOST",
-                          error_message="后台进程中断，任务未完成",
-                          message="E_WORKER_LOST: 后台进程中断，任务未完成",
-                          remedy="重新 ingest 即可（已入库的部分会复用）。",
-                          finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            if job.get("video_id"):
-                live = db.get_video(job["video_id"]) or {}
-                if live.get("status") in ("analyzing", "new", "queued", "running", "ingesting"):
-                    db.update_video(job["video_id"], status="failed")
-    except Exception:  # noqa: BLE001 - never let cleanup block the queue
-        return
-
-
-@contextlib.contextmanager
-def _ingest_slot(cfg: Any, job_id: str, *, timeout_s: int = 1800, stale_s: int = 180):
-    """One ingest at a time, with the queue made visible.
-
-    Measured on the same video: alone 74s, three at once 320s (4.3x) — CPU-bound
-    work (scenes, OCR, ASR) just thrashes. A lock file serialises them; the job
-    that waits reports `排队中` instead of looking stuck at 0%. The lock carries a
-    heartbeat so a killed worker cannot wedge the queue forever.
-    """
-    lock = cfg.home / "jobs" / ".ingest.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_s
-    announced = False
-    while True:
-        if _cancel_marker(cfg, job_id).exists():
-            _mark_canceled(cfg, job_id)
-            raise Video2AgentError("E_CANCELED", "任务已取消", "重新开始即可。")
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except (FileExistsError, PermissionError):
-            # Windows can report a held O_EXCL lock as EACCES (PermissionError),
-            # not FileExistsError. Treat it as queue contention, not a crash.
-            try:
-                age = time.time() - lock.stat().st_mtime
-            except OSError:
-                age = 0.0
-            if age > stale_s:
-                # The previous worker died without cleaning up. Mark its job failed
-                # so its card does not poll a `running` row forever, then take over.
-                _fail_orphaned_job(cfg, lock)
-                try:
-                    lock.unlink()
-                except OSError:
-                    pass
-                continue
-            if not announced:
-                announced = True
-                with Database(cfg.db_path) as db:
-                    db.update_job(job_id, state="queued", stage="queued",
-                                  message="排队中：已有一个入库任务在运行")
-            if time.monotonic() > deadline:
-                # Leave a terminal state behind: a queued row would otherwise be
-                # polled forever by the card.
-                with Database(cfg.db_path) as db:
-                    db.update_job(job_id, state="failed", stage="failed", progress=0.0,
-                                  error_code="E_BUSY", error_message="入库队列等待超时",
-                                  message="E_BUSY: 入库队列等待超时",
-                                  remedy="等当前入库结束，或把并发降到 1 后重试。",
-                                  finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-                raise Video2AgentError("E_BUSY", "入库队列等待超时", "等当前入库结束，或把并发降到 1 后重试。")
-            time.sleep(2.0)
-            continue
-        os.write(fd, f"{os.getpid()} {job_id}".encode("ascii"))
-        os.close(fd)
-        break
-    stop = threading.Event()
-
-    def _heartbeat() -> None:
-        while not stop.wait(20):
-            try:
-                os.utime(lock)
-            except OSError:
-                return
-
-    beat = threading.Thread(target=_heartbeat, name="vp-ingest-lock", daemon=True)
-    beat.start()
-    try:
-        # Cancelled in the window between acquiring the lock and starting work:
-        # raise inside the try so the lock is released. Raising before it left
-        # .ingest.lock behind and the next ingest waited the full 180s stale
-        # window for a job that never started.
-        if _cancel_marker(cfg, job_id).exists():
-            _mark_canceled(cfg, job_id)
-            raise Video2AgentError("E_CANCELED", "任务已取消", "重新开始即可。")
-        yield
-    finally:
-        stop.set()
-        beat.join(timeout=0.2)
-        try:
-            lock.unlink()
-        except OSError:
-            pass
-
-
 def _worker(args: argparse.Namespace) -> int:
     cfg = load_config(args.home, _cookie_overrides(args))
     try:
-        with _ingest_slot(cfg, args.job_id):
-            result = _run_job(args.job_id, cfg)
+        with Database(cfg.db_path) as db, db.conn:
+            db.conn.execute("UPDATE jobs SET pid=? WHERE id=?", [os.getpid(), args.job_id])
+        result = _run_job(args.job_id, cfg)
         print(json_dumps(result, indent=2))
         return 0
     except Exception as e:
@@ -1278,7 +1116,7 @@ def _merge_evidence_results(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _wait_job(cfg: Any, job_id: str, timeout: float = 1800, *, wait_for: str = "ready") -> dict[str, Any]:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         with Database(cfg.db_path) as db:
             job = db.reconcile_job(job_id)
             if not job:
@@ -1288,8 +1126,10 @@ def _wait_job(cfg: Any, job_id: str, timeout: float = 1800, *, wait_for: str = "
             if wait_for == "transcript" and job["state"] == "running" and job.get("video_id"):
                 if db.active_caption_job(db.get_video(job["video_id"])) == job_id:
                     return {**job, "transcript_ready": True}
-        time.sleep(max(0, min(1.0, deadline - time.monotonic())))
-    raise Video2AgentError("E_TIMEOUT", f"Job still running after {timeout}s", "Use video2agent jobs --id to check later.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Video2AgentError("E_TIMEOUT", f"Job still running after {timeout}s", "Use video2agent jobs --id to check later.")
+        time.sleep(min(0.5, remaining))
 
 
 def _run_account(args: Any, cfg: Any) -> dict[str, Any]:
@@ -1590,6 +1430,11 @@ def read_transcript(
             "severity": "info",
             "remedy": "换一个范围内的起点，或确认该段是无声/纯画面。",
         })
+    analysis_metrics = (video.get("meta") or {}).get("analysis_metrics") or {}
+    transcript_source = (
+        (analysis_metrics.get("transcript_source") if isinstance(analysis_metrics, dict) else None)
+        or (segs[0].get("source") if segs else "none")
+    )
     if compact:
         lines: list[str] = []
         chars = 0
@@ -1605,6 +1450,7 @@ def read_transcript(
             "ok": True,
             "video_id": video_id,
             "format": "compact",
+            "transcript_source": transcript_source,
             "lines": lines,
             "chars": chars,
             "segments": len(segs),
@@ -1624,6 +1470,7 @@ def read_transcript(
     return {
         "ok": True,
         "video_id": video_id,
+        "transcript_source": transcript_source,
         "segments": out,
         "chars": chars,
         "truncated": next_start is not None,

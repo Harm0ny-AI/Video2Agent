@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -178,27 +179,91 @@ class UiSettingsTests(unittest.TestCase):
             cfg = load_config(Path(tmp))
             path = cfg.home / "ui-settings.json"
             path.write_text(json.dumps({"accentColor": "#ff5500", "processLimit": 6}), encoding="utf-8")
+            self.assertEqual(read_ui_settings(cfg)["hardsubPriority"], "asr")
 
             saved = patch_ui_settings(cfg, {
                 "douyinSearch": True,
                 "searchPlatform": "youtube_bilibili",
+                "hardsubPriority": " OCR ",
                 "cacheDays": 999,
                 "cacheLimitGb": 0,
                 "language": "en",
             })
             self.assertTrue(saved["douyinSearch"])
             self.assertEqual(saved["searchPlatform"], "youtube_bilibili")
+            self.assertEqual(saved["hardsubPriority"], "ocr")
+            self.assertEqual(read_ui_settings(cfg)["hardsubPriority"], "ocr")
             self.assertEqual(saved["cacheDays"], 365)
             self.assertEqual(saved["cacheLimitGb"], 1)
             self.assertEqual(saved["language"], "en")
 
-            clamped_sp = patch_ui_settings(cfg, {"searchPlatform": "invalid_choice"})
-            self.assertEqual(clamped_sp["searchPlatform"], "auto")
+            clamped = patch_ui_settings(cfg, {"searchPlatform": "invalid_choice", "hardsubPriority": "invalid"})
+            self.assertEqual(clamped["searchPlatform"], "auto")
+            self.assertEqual(clamped["hardsubPriority"], "asr")
 
             raw = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(raw["accentColor"], "#ff5500")
             self.assertEqual(raw["processLimit"], 6)
             self.assertTrue(read_ui_settings(cfg)["douyinSearch"])
+
+    def test_waits_for_shared_settings_lock_and_merges_latest_file(self) -> None:
+        promo = Path(__file__).resolve().parents[1] / ".promo"
+        promo.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=promo) as tmp:
+            cfg = load_config(tmp)
+            target = cfg.home / "ui-settings.json"
+            lock = target.with_name(target.name + ".lock")
+            lock.touch()
+
+            def finish_dsh_write(_interval):
+                target.write_text(json.dumps({
+                    "hardsubPriority": "ocr", "cacheExpire": "false",
+                    "cacheLimitEnabled": " false ", "douyinSearch": "false",
+                }), encoding="utf-8")
+                lock.unlink()
+
+            with patch("video2agent.ui_settings.time.sleep", side_effect=finish_dsh_write) as wait:
+                saved = patch_ui_settings(cfg, {"cacheDays": 21})
+            wait.assert_called_once()
+            self.assertEqual(saved["cacheDays"], 21)
+            self.assertEqual(saved["hardsubPriority"], "ocr")
+            self.assertIs(saved["cacheExpire"], False)
+            self.assertIs(saved["cacheLimitEnabled"], False)
+            self.assertIs(saved["douyinSearch"], False)
+            self.assertEqual(read_ui_settings(cfg), saved)
+            self.assertFalse(lock.exists())
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the settings script")
+    def test_stale_preferences_tab_only_saves_the_edited_fields(self) -> None:
+        html = web_ui._render_html(token="test-token", default_lang="en")
+        drafts = html[html.index("    function syncPrefsDraft("):html.index("    async function refreshState(")]
+        handlers = html[html.index('      byId("sel-search-platform").onchange'):html.index('      byId("btn-clean-cache").onclick')]
+        script = """
+const assert = require('node:assert/strict');
+const controls = {};
+const byId = (id) => controls[id] ??= {};
+const appState = {prefsDirty: new Set(), busy: {}, msg: {}, data: {ui_settings: {hardsubPriority: 'asr'}}};
+const render = () => {};
+const t = (key) => key;
+const stored = {hardsubPriority: 'ocr', cacheDays: 7};
+const calls = [];
+const api = async (path, request) => {
+  calls.push([path, request]);
+  return {ui_settings: {...Object.assign(stored, request.body)}};
+};
+""" + drafts + handlers + """
+syncPrefsDraft(appState.data);
+controls['inp-cache-days'].oninput({target: {value: '19'}});
+(async () => {
+  await controls['btn-save-prefs'].onclick();
+  assert.deepEqual(calls[0], ['/api/ui-settings', {method: 'PATCH', body: {cacheDays: 19}}]);
+  assert.equal(appState.prefsDraft.hardsubPriority, 'ocr');
+  await controls['btn-save-prefs'].onclick();
+  assert.deepEqual(calls[1][1].body, {});
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=script, encoding="utf-8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_unknown_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,6 +322,11 @@ class WebUiServerTests(unittest.TestCase):
             self.assertEqual(r_page.status_code, 200)
             self.assertIn("Video2Agent", r_page.text)
             self.assertIn("可查看服务商提供的免费额度", r_page.text)
+            self.assertLess(r_page.text.index('id="sel-search-platform"'),
+                            r_page.text.index('id="sel-hardsub-priority"'))
+            for label in ("Uncaptioned video priority", "无字幕视频优先方式",
+                          "语音识别优先（画面字幕兜底）", "画面字幕优先（语音识别兜底）"):
+                self.assertIn(label, r_page.text)
             self.assertNotIn("白嫖", r_page.text)
             self.assertNotIn("肥鱼", r_page.text)
 
@@ -301,6 +371,13 @@ class WebUiServerTests(unittest.TestCase):
             self.assertEqual(r_set.json()["ui_settings"]["searchPlatform"], "youtube")
             self.assertEqual(read_ui_settings(cfg)["searchPlatform"], "youtube")
             self.assertEqual(read_ui_settings(cfg)["language"], "zh")
+            priority_url = handle.base_url + "/api/ui-settings"
+            self.assertEqual(requests.patch(priority_url, json={"hardsubPriority": "ocr"}, timeout=5).status_code, 403)
+            priority = requests.patch(priority_url, json={"hardsubPriority": "ocr"}, headers=headers, timeout=5)
+            self.assertEqual(priority.status_code, 200)
+            self.assertEqual(priority.json()["ui_settings"]["hardsubPriority"], "ocr")
+            self.assertEqual(read_ui_settings(cfg)["hardsubPriority"], "ocr")
+            self.assertEqual(read_ui_settings(cfg)["searchPlatform"], "youtube")
 
             # 5. Save and clear cloud API key without leaking the secret
             saved_keys: list[str] = []

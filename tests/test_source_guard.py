@@ -2,8 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from video2agent import cli, pipeline
-from video2agent.config import load_config
+from video2agent import pipeline
 from video2agent.util import Video2AgentError
 
 
@@ -83,33 +82,25 @@ class EvidenceSnapshotTest(unittest.TestCase):
 
 class IngestCancelLockTest(unittest.TestCase):
     def test_cancel_after_acquiring_releases_the_lock(self):
-        with tempfile.TemporaryDirectory() as td:
-            cfg = load_config(Path(td))
-            (cfg.home / "jobs").mkdir(parents=True, exist_ok=True)
-            lock = cfg.home / "jobs" / ".ingest.lock"
-            calls = {"n": 0}
+        from video2agent.ingest_jobs import try_claim, wait_for_claim
 
-            class _Marker:
-                def __init__(self, flag):
-                    self.flag = flag
+        promo = Path(__file__).resolve().parents[1] / ".promo"
+        with tempfile.TemporaryDirectory(dir=promo) as td:
+            path = Path(td) / "slot.lock"
+            calls = 0
 
-                def exists(self):
-                    return self.flag
+            def check():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise Video2AgentError("E_CANCELED", "Canceled")
 
-            def fake_marker(_cfg, _job_id):
-                calls["n"] += 1
-                return _Marker(calls["n"] > 1)
-
-            original = cli._cancel_marker
-            cli._cancel_marker = fake_marker
-            try:
-                with self.assertRaises(Video2AgentError) as ctx:
-                    with cli._ingest_slot(cfg, "job_test"):
-                        pass
-            finally:
-                cli._cancel_marker = original
+            with self.assertRaises(Video2AgentError) as ctx:
+                with wait_for_claim(path, check=check, waiting=lambda: None):
+                    self.fail("started a canceled ingest")
             self.assertEqual(ctx.exception.code, "E_CANCELED")
-            self.assertFalse(lock.exists(), "a cancelled ingest left the queue lock behind")
+            with try_claim(path) as acquired:
+                self.assertTrue(acquired)
 
 
 if __name__ == "__main__":

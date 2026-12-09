@@ -404,5 +404,39 @@ class AutoSearchRoutingTests(unittest.TestCase):
             self.assertTrue(any(w.get("code") == "PLATFORM_FAILED" and w.get("platform") == "youtube" for w in partial["warnings"]))
 
 
+class YoutubeJsRuntimeArgsTests(unittest.TestCase):
+    def test_enables_node_runtime_for_youtube_when_deno_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp))
+
+            def fake_which(name: str) -> str | None:
+                return "/usr/bin/node" if name == "node" else None
+
+            with patch.object(sources, "which", side_effect=fake_which):
+                for url in (
+                    "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                    "https://youtu.be/jNQXAC9IVRw",
+                    "https://music.youtube.com/watch?v=jNQXAC9IVRw",
+                ):
+                    args = sources._common_args(cfg, url)
+                    idx = args.index("--js-runtimes")
+                    self.assertEqual(args[idx + 1], "node")
+
+                bili_args = sources._common_args(cfg, "https://www.bilibili.com/video/BV1xx411c7mD")
+                self.assertNotIn("--js-runtimes", bili_args)
+                self.assertNotIn("--js-runtimes", sources._common_args(cfg, "https://example.com/v.mp4"))
+
+    def test_skips_node_runtime_when_deno_present_or_node_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(Path(tmp))
+            yt_url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+            with patch.object(sources, "which", side_effect=lambda name: f"/usr/bin/{name}"):
+                self.assertNotIn("--js-runtimes", sources._common_args(cfg, yt_url))
+
+            with patch.object(sources, "which", return_value=None):
+                self.assertNotIn("--js-runtimes", sources._common_args(cfg, yt_url))
+
+
 if __name__ == "__main__":
     unittest.main()

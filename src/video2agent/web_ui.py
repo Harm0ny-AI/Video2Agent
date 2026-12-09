@@ -114,8 +114,8 @@ def _safe_doctor(cfg: Config) -> dict[str, Any]:
         res.setdefault("checks", []).insert(0, {
             "name": "python_deps",
             "ok": False,
-            "detail": f"{type(cli._DEP_ERROR).__name__}: {cli._DEP_ERROR}",
-            "remedy": 'pip install "video2agent"',
+            "detail": "Video2Agent is missing components needed to run.",
+            "remedy": "Follow the installation guide to repair Video2Agent, then reopen Settings.",
             "required": True,
         })
     return res
@@ -565,11 +565,20 @@ def _make_handler(controller: _UiController, default_lang: str):
                 self._send_error(500, "E_INTERNAL", str(exc) or type(exc).__name__)
 
         def do_POST(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
+            path = urlparse(self.path).path or "/"
             if not path.startswith("/api/"):
                 self._send_error(404, "E_NOT_FOUND", f"Not found: {path}")
                 return
+            self._handle_write(path)
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path or "/"
+            if path != "/api/ui-settings":
+                self._send_error(404, "E_NOT_FOUND", f"Not found: {path}")
+                return
+            self._handle_write(path)
+
+        def _handle_write(self, path: str) -> None:
             if not self._authorize_api():
                 return
             try:
@@ -664,7 +673,7 @@ def _make_handler(controller: _UiController, default_lang: str):
                     clear_persistent_profile(cfg.home / "cookies" / "douyin.txt")
                     self._send_json(200, {"ok": True, "douyin": _safe_douyin_status(cfg, controller)})
                     return
-                if path == "/api/settings":
+                if path in ("/api/settings", "/api/ui-settings"):
                     saved = patch_ui_settings(cfg, data)
                     self._send_json(200, {
                         "ok": True,
@@ -1096,6 +1105,7 @@ _HTML_TEMPLATE = """<!doctype html>
         enableAsr: "Install local speech and download model",
         asrSetupUnavailable: "Local speech setup is unavailable here. You can connect cloud speech in Cloud settings.",
         asrInstallFailed: "Could not enable local recognition. Check your connection and try again.",
+        ocrBuiltin: "On-screen text reading: Ready (PP-OCRv4, built-in)",
         ocrSystem: "On-screen text reading: Ready (System built-in)",
         ocrHighAccuracy: "On-screen text reading: Ready (High accuracy)",
         ocrNotReady: "On-screen text reading: Not ready (install in Environment Check)",
@@ -1115,6 +1125,10 @@ _HTML_TEMPLATE = """<!doctype html>
         dyHint: "Complete the login and any verification in the browser window that opens.",
         prefsTitle: "Search & Cache Policy",
         searchPlatform: "Default Search Platform",
+        hardsubPriority: "Uncaptioned video priority",
+        hardsubPriorityAsr: "Speech recognition first (on-screen subtitles as backup)",
+        hardsubPriorityOcr: "On-screen subtitles first (speech recognition as backup)",
+        hardsubPriorityHint: "Applies when a video has no caption track and speech recognition is set up. Without speech recognition, on-screen subtitles are tried automatically.",
         spAuto: "Auto (English -> YouTube w/ fallback; Chinese -> Bilibili)",
         spYoutube: "YouTube",
         spBilibili: "Bilibili",
@@ -1131,7 +1145,7 @@ _HTML_TEMPLATE = """<!doctype html>
         mcpNote: "Paste into Claude Desktop, Cursor, Windsurf, Cline, Cherry Studio, or Antigravity.",
         mcpSkillTip: "Tip: run `video2agent setup --target all` (or claude / codex / antigravity) to install the companion Agent Skill so clients trigger video tools proactively.",
         copyUvx: "Copy uvx Config",
-        copyCli: "Copy local CLI Config",
+        copyCli: "Copy local configuration",
         copied: "Copied to clipboard",
         confirmClearKey: "Clear the saved API key?",
         confirmUninstall: "Delete downloaded model cache from disk?",
@@ -1213,6 +1227,7 @@ _HTML_TEMPLATE = """<!doctype html>
         enableAsr: "启用本地识别并下载模型",
         asrSetupUnavailable: "此处暂时无法启用本地识别，可前往云端设置连接语音识别服务。",
         asrInstallFailed: "无法启用本地识别，请检查网络后重试。",
+        ocrBuiltin: "本机画面识字：已就绪（PP-OCRv4，内置）",
         ocrSystem: "本机画面识字：已就绪（系统内置）",
         ocrHighAccuracy: "本机画面识字：已就绪（本地高精度）",
         ocrNotReady: "本机画面识字：未就绪（可在环境检查中安装）",
@@ -1232,6 +1247,10 @@ _HTML_TEMPLATE = """<!doctype html>
         dyHint: "请在弹出的浏览器窗口中完成登录或安全验证，完成后会自动同步状态。",
         prefsTitle: "检索与缓存策略",
         searchPlatform: "默认搜索平台",
+        hardsubPriority: "无字幕视频优先方式",
+        hardsubPriorityAsr: "语音识别优先（画面字幕兜底）",
+        hardsubPriorityOcr: "画面字幕优先（语音识别兜底）",
+        hardsubPriorityHint: "仅在视频没有自带字幕且已配置语音识别时生效；未配置语音识别时会自动尝试画面字幕。",
         spAuto: "自动（英文优先 YouTube 并在不可达时回退 B 站；中文优先 B 站）",
         spYoutube: "仅 YouTube",
         spBilibili: "仅 B 站",
@@ -1248,7 +1267,7 @@ _HTML_TEMPLATE = """<!doctype html>
         mcpNote: "复制到 Claude Desktop、Cursor、Windsurf、Cline、Cherry Studio 或 Antigravity 的 MCP 配置文件。",
         mcpSkillTip: "提示：运行 `video2agent setup --target all`（或 claude / codex / antigravity）安装配套 Agent Skill，可让客户端遇到视频问题时自动调用 MCP。",
         copyUvx: "复制 uvx 配置",
-        copyCli: "复制本机 CLI 配置",
+        copyCli: "复制本机配置",
         copied: "已复制到剪贴板",
         confirmClearKey: "清除已保存的 API Key？",
         confirmUninstall: "从磁盘删除已下载的本机模型缓存？",
@@ -1280,6 +1299,7 @@ _HTML_TEMPLATE = """<!doctype html>
       keyInput: "",
       cloudDraft: null,
       prefsDraft: null,
+      prefsDirty: new Set(),
       customModel: "",
       biliQr: null,
       biliKey: "",
@@ -1309,7 +1329,7 @@ _HTML_TEMPLATE = """<!doctype html>
       return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     }
 
-    function syncDrafts(data) {
+    function syncCloudDraft(data) {
       const c = data.cloud || {};
       appState.cloudDraft = {
         provider: c.provider || "siliconflow",
@@ -1319,16 +1339,31 @@ _HTML_TEMPLATE = """<!doctype html>
         asr_enabled: c.asr_enabled !== false,
         ocr_enabled: !!c.ocr_enabled,
       };
+    }
+
+    function syncPrefsDraft(data) {
+      appState.prefsDirty.clear();
       const u = data.ui_settings || {};
       appState.prefsDraft = {
         searchPlatform: u.searchPlatform || "auto",
+        hardsubPriority: u.hardsubPriority || "asr",
         douyinSearch: !!u.douyinSearch,
         cacheExpire: u.cacheExpire !== false,
         cacheDays: Number(u.cacheDays || 7),
         cacheLimitEnabled: u.cacheLimitEnabled !== false,
         cacheLimitGb: Number(u.cacheLimitGb || 20),
       };
+    }
+
+    function syncDrafts(data) {
+      syncCloudDraft(data);
+      syncPrefsDraft(data);
       appState.customModel = ((data.models || {}).asr || {}).selected || "sensevoice";
+    }
+
+    function editPref(key, value) {
+      appState.prefsDraft[key] = value;
+      appState.prefsDirty.add(key);
     }
 
     async function refreshState() {
@@ -1407,7 +1442,7 @@ _HTML_TEMPLATE = """<!doctype html>
       const asrState = !asr.runtime_available ? "asrDisabled" : asr.usable ? "cachedYes" : "cachedNo";
       const ocr = models.ocr || {};
       const legacyModels = (models.cached_models || []).filter((model) => model.legacy);
-      const ocrState = !ocr.available ? "ocrNotReady" : ocr.zero_install ? "ocrSystem" : "ocrHighAccuracy";
+      const ocrState = !ocr.available ? "ocrNotReady" : ocr.engine_package === "lite_ocr" ? "ocrBuiltin" : ocr.zero_install ? "ocrSystem" : "ocrHighAccuracy";
       const bili = d.bilibili || {};
       const dy = d.douyin || {};
       const instTask = (d.tasks && d.tasks.install) || {};
@@ -1614,6 +1649,14 @@ _HTML_TEMPLATE = """<!doctype html>
               <option value="youtube_bilibili" ${pd.searchPlatform === "youtube_bilibili" ? "selected" : ""}>${esc(t("spBoth"))}</option>
             </select>
           </div>
+          <div style="margin-top:10px">
+            <label class="field" for="sel-hardsub-priority">${esc(t("hardsubPriority"))}</label>
+            <select id="sel-hardsub-priority" aria-describedby="hint-hardsub-priority">
+              <option value="asr" ${pd.hardsubPriority === "asr" ? "selected" : ""}>${esc(t("hardsubPriorityAsr"))}</option>
+              <option value="ocr" ${pd.hardsubPriority === "ocr" ? "selected" : ""}>${esc(t("hardsubPriorityOcr"))}</option>
+            </select>
+            <div id="hint-hardsub-priority" class="hint">${esc(t("hardsubPriorityHint"))}</div>
+          </div>
           <div class="row">
             <label class="check"><input id="chk-dy-search" type="checkbox" ${pd.douyinSearch ? "checked" : ""}> ${esc(t("douyinSearch"))}</label>
           </div>
@@ -1815,7 +1858,7 @@ _HTML_TEMPLATE = """<!doctype html>
         try {
           const res = await api("/api/cloud/config", { body: appState.cloudDraft });
           appState.data.cloud = res.cloud;
-          syncDrafts(appState.data);
+          syncCloudDraft(appState.data);
           appState.msg.cloud = { kind: "ok", text: t("savedOk") };
         } catch (err) {
           appState.msg.cloud = { kind: "err", text: err.message };
@@ -1983,21 +2026,31 @@ _HTML_TEMPLATE = """<!doctype html>
         render();
       };
 
-      byId("sel-search-platform").onchange = (e) => { appState.prefsDraft.searchPlatform = e.target.value; };
-      byId("chk-dy-search").onchange = (e) => { appState.prefsDraft.douyinSearch = e.target.checked; };
-      byId("chk-cache-expire").onchange = (e) => { appState.prefsDraft.cacheExpire = e.target.checked; };
-      byId("inp-cache-days").oninput = (e) => { appState.prefsDraft.cacheDays = Number(e.target.value || 7); };
-      byId("chk-cache-limit").onchange = (e) => { appState.prefsDraft.cacheLimitEnabled = e.target.checked; };
-      byId("inp-cache-gb").oninput = (e) => { appState.prefsDraft.cacheLimitGb = Number(e.target.value || 20); };
+      byId("sel-search-platform").onchange = (e) => editPref("searchPlatform", e.target.value);
+      byId("sel-hardsub-priority").onchange = (e) => editPref("hardsubPriority", e.target.value);
+      byId("chk-dy-search").onchange = (e) => editPref("douyinSearch", e.target.checked);
+      byId("chk-cache-expire").onchange = (e) => editPref("cacheExpire", e.target.checked);
+      byId("inp-cache-days").oninput = (e) => editPref("cacheDays", Number(e.target.value || 7));
+      byId("chk-cache-limit").onchange = (e) => editPref("cacheLimitEnabled", e.target.checked);
+      byId("inp-cache-gb").oninput = (e) => editPref("cacheLimitGb", Number(e.target.value || 20));
       byId("btn-save-prefs").onclick = async () => {
+        if (appState.busy.prefs) return;
+        appState.busy.prefs = true;
+        const patch = Object.fromEntries([...appState.prefsDirty].map((key) => [key, appState.prefsDraft[key]]));
         try {
-          const res = await api("/api/settings", { body: appState.prefsDraft });
+          const res = await api("/api/ui-settings", { method: "PATCH", body: patch });
+          const pending = [...appState.prefsDirty]
+            .filter((key) => patch[key] !== appState.prefsDraft[key])
+            .map((key) => [key, appState.prefsDraft[key]]);
           appState.data.ui_settings = res.ui_settings;
           appState.data.cache = res.cache;
-          syncDrafts(appState.data);
+          syncPrefsDraft(appState.data);
+          for (const [key, value] of pending) editPref(key, value);
           appState.msg.prefs = { kind: "ok", text: t("savedOk") };
         } catch (err) {
           appState.msg.prefs = { kind: "err", text: err.message };
+        } finally {
+          appState.busy.prefs = false;
         }
         render();
       };

@@ -661,22 +661,43 @@ const FAST_ASR_MODELS = new Set([
 ])
 const asrExtraForModel = (model) => FAST_ASR_MODELS.has(String(model).trim().toLowerCase()) ? 'fast-asr' : 'asr'
 const ASR_SETUP_ERRORS = new Set(['E_ASR_MISSING', 'E_ASR_NOT_CONFIGURED', 'E_MODEL_MISSING'])
+const ASR_FAILED_ERRORS = new Set(['E_CLOUD_ASR', 'E_ASR_FAILED'])
+const SPEECH_SETUP_ACTIONS = 'After explicit consent to local installation, call '
+  + 'video2agent(command="admin", admin_action="setup-local-asr") directly, passing model if requested. '
+  + 'After consent to cloud, guide the user to Video2Agent Settings → Cloud. '
+  + 'Never install or open Settings without explicit permission.'
 const ASR_SETUP_HINT = 'Answer with the available evidence first. Ask one brief question offering local speech '
   + 'recognition (private, no API key, SenseVoice ~229 MB) or cloud speech recognition (no local model download). '
-  + 'After explicit consent to local installation, call video2agent(command="admin", admin_action="setup-local-asr") '
-  + 'directly, passing model if requested. After consent to cloud, guide the user to Video2Agent Settings → Cloud. '
-  + 'Never install or open Settings without explicit permission.'
+  + SPEECH_SETUP_ACTIONS
+const ASR_FAILED_HINT = 'Answer with the available evidence first. Describe the speech recognition failure in plain language. '
+  + 'Ask one brief question offering to check cloud speech recognition settings or switch to private on-device '
+  + 'speech recognition (SenseVoice ~229 MB, no API key). ' + SPEECH_SETUP_ACTIONS
+
+function speechErrorSetup(code) {
+  if (ASR_SETUP_ERRORS.has(code)) return ASR_SETUP_HINT
+  if (ASR_FAILED_ERRORS.has(code)) return ASR_FAILED_HINT
+}
 
 function needsSpeechSetup(overview) {
-  if (!overview || overview.media_state === 'deferred') return false
+  if (!overview || overview.metrics?.transcript_source === 'hardsub_ocr') return false
   const segments = overview.counts?.transcript_segments ?? overview.counts?.segments
   if (overview.capabilities?.transcript === true || (overview.capabilities?.transcript !== false && segments > 0)
     || overview.transcript_preview?.length || overview.transcript?.length
     || overview.metrics?.asr?.no_speech || overview.audio?.has_audio === false) return false
   const codes = new Set(Array.isArray(overview.warnings) ? overview.warnings.map((warning) => warning?.code) : [])
   if (codes.has('NO_AUDIO') || codes.has('NO_SPEECH')) return false
-  return segments === 0 || [...codes].some((code) => ASR_SETUP_ERRORS.has(code)
+  return [...codes].some((code) => ASR_SETUP_ERRORS.has(code)
     || ['NO_TRANSCRIPT', 'ASR_FAILED', 'ASR_SKIPPED'].includes(code))
+}
+
+function subtitleLanguageSetup(overview) {
+  if (overview?.metrics?.transcript_source === 'hardsub_ocr' || overview?.capabilities?.transcript
+    || overview?.transcript_preview?.length || overview?.counts?.segments > 0) return undefined
+  if (overview?.warnings?.some((warning) => warning?.code === 'HARDSUB_LANGUAGE_SETUP')) {
+    return '先根据已有的视频信息和画面回答。如果字幕有助于回答，可以在结尾轻声询问是否需要帮助在系统语言设置中添加相应的文字识别语言，或配置语音识别。'
+      + '语音识别可选择在本机私密运行（SenseVoice 约 229 MB，无需密钥），或连接云端服务（无需下载本地模型）。'
+      + SPEECH_SETUP_ACTIONS
+  }
 }
 
 // Hard routing: public practical questions try one Bilibili/Douyin find before
@@ -932,18 +953,26 @@ function sanitizeUiSettings(raw) {
     if (!Number.isFinite(n)) return fallback
     return Math.max(min, Math.min(max, Math.round(n)))
   }
+  const settingBool = (value, fallback) => {
+    if (typeof value === 'boolean') return value
+    const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
+    if (normalized === 'true' || normalized === 'false') return normalized === 'true'
+    return fallback
+  }
   const spRaw = String(source.searchPlatform || '').trim().toLowerCase()
   const searchPlatform = ['auto', 'youtube', 'bilibili', 'youtube_bilibili'].includes(spRaw) ? spRaw : ''
+  const priority = typeof source.hardsubPriority === 'string' ? source.hardsubPriority.trim().toLowerCase() : ''
   const out = {
     enabled: source.enabled !== false,
-    douyinSearch: source.douyinSearch === true,
+    douyinSearch: settingBool(source.douyinSearch, false),
+    hardsubPriority: priority === 'ocr' ? 'ocr' : 'asr',
     cacheTtlMs: number(source.cacheTtlMs, 24 * 60 * 60 * 1000, 60 * 1000, 30 * 24 * 60 * 60 * 1000),
-    cacheExpire: source.cacheExpire !== false,
+    cacheExpire: settingBool(source.cacheExpire, true),
     cacheDays: number(source.cacheDays, 7, 1, 365),
-    cacheLimitEnabled: source.cacheLimitEnabled === undefined || source.cacheLimitEnabled === true,
+    cacheLimitEnabled: settingBool(source.cacheLimitEnabled, true),
     cacheLimitGb: number(source.cacheLimitGb, 20, 1, 20),
     // No profile / OCR-budget / hold-time / auto-pick keys: ingest is lazy
-    // (captions, else ASR, and a frame is OCR'd the first time it is asked for),
+    // (captions first, and a frame is OCR'd the first time it is asked for),
     // the model starts the videos it selected, and no countdown exists to tune.
     processLimit: number(source.processLimit, 10, 1, 10),
     accentColor: /^#[0-9a-fA-F]{6}$/.test(String(source.accentColor || '')) ? String(source.accentColor).toLowerCase() : '#0a84ff',
@@ -1346,7 +1375,7 @@ function commandArgs(args) {
     // No profile and no OCR budget: the pipeline does the cheap, always-correct thing
     // (captions, else ASR) and reads a frame's text the first time that frame is
     // asked for. "How much work" is not a knob anyone has to set.
-    const ingest = ['ingest', String(args.source)]
+    const ingest = ['ingest', String(args.source), '--media', 'auto']
     // A logged-in cookie file is what makes Bilibili hand over its CC/AI subtitles
     // instead of falling back to ASR.
     const cookies = persistedCookiesPath()
@@ -2071,12 +2100,14 @@ export function apply(ctx, config) {
         const ocr = data && data.ocr
         if (r.code === 0 && ocr && typeof ocr.available === 'boolean') {
           const zeroInstall = ocr.available && ocr.zero_install === true
+          const builtInLite = ocr.available && ocr.engine_package === 'lite_ocr'
           const engine = String(ocr.engine_package || ocr.engine || (ocr.available && !zeroInstall ? 'rapidocr' : ''))
           return {
             ok: ocr.available,
             supported: true,
-            detail: zeroInstall ? '已就绪（系统内置）' : ocr.available ? '已就绪（本地高精度）' : '未安装',
+            detail: builtInLite ? '已就绪（PP-OCRv4，内置）' : zeroInstall ? '已就绪（系统内置）' : ocr.available ? '已就绪（本地高精度）' : '未安装',
             engine: zeroInstall ? (ocr.engine || engine) : engine,
+            engine_package: String(ocr.engine_package || ''),
             zero_install: zeroInstall,
             version: String(ocr.version || ''),
           }
@@ -2284,7 +2315,7 @@ export function apply(ctx, config) {
         ffmpeg: ffmpegHint,
         browser: 'pip install "video2agent[browser]"（Playwright，用于抖音登录/账号读取）',
       },
-      ocr: { ok: ocr.ok, supported: ocr.supported, detail: ocr.detail, engine: ocr.engine, version: ocr.version || '', zero_install: !!ocr.zero_install },
+      ocr: { ok: ocr.ok, supported: ocr.supported, detail: ocr.detail, engine: ocr.engine, engine_package: ocr.engine_package || '', version: ocr.version || '', zero_install: !!ocr.zero_install },
       browser: { ok: browser.ok, supported: browser.supported, detail: browser.detail, version: browser.version || '', interpreter: browser.interpreter || "" },
       canInstall: {
         cli: runtimePython.ok && !cliOk,
@@ -3372,8 +3403,8 @@ export function apply(ctx, config) {
           ok: false,
           error: {
             code: 'E_BROWSER_INSTALL',
-            message: 'Playwright 已装好，但 Chromium 下载失败',
-            remedy: '先安装 Chrome/Edge，或运行 python -m playwright install chromium 后重试。',
+            message: '浏览器组件下载失败。',
+            remedy: '请重试，或安装 Chrome 或 Edge 后重新检测。',
           },
           output,
           status: await setupStatus(),
@@ -3641,26 +3672,7 @@ export function apply(ctx, config) {
             let incoming = null
             try { incoming = JSON.parse(body || '{}') } catch { incoming = null }
             if (!incoming || typeof incoming !== 'object') return sendJson(res, 400, { error: 'invalid settings' })
-            // Apply the body as a patch over what is stored: a client that sends
-            // only one field (e.g. the theme colour) must not silently reset the
-            // others to their defaults.
-            // Patch the raw file, not the merged view. Writing merged Config
-            // values into ui-settings.json would freeze keys the user never
-            // saved and make later Config edits invisible.
-            const raw = readRawUiSettings()
-            const clean = sanitizeUiSettings({ ...raw, ...incoming })
-            const next = { ...raw }
-            for (const key of ['enabled', 'douyinSearch', 'searchPlatform', 'cacheTtlMs', 'cacheExpire', 'cacheDays', 'cacheLimitEnabled', 'cacheLimitGb', 'processLimit', 'accentColor', 'cookiesPath']) {
-              if (key === 'searchPlatform') {
-                if (key in incoming) {
-                  if (clean.searchPlatform) next.searchPlatform = clean.searchPlatform
-                  else delete next.searchPlatform
-                }
-                continue
-              }
-              if (key in incoming || key in raw) next[key] = clean[key]
-            }
-            writeUiSettings(next)
+            await writeUiSettings(incoming)
             return sendJson(res, 200, readMergedSettings())
           } catch (e) {
             try {
@@ -4359,7 +4371,7 @@ export function apply(ctx, config) {
             } catch {}
             const out = await withConfirmTokenLock(async () => {
               const retryToken = issueConfirmToken([source])
-              const args = ['ingest', source, '--confirm-token', retryToken]
+              const args = ['ingest', source, '--media', 'auto', '--confirm-token', retryToken]
               const retryCookies = persistedCookiesPath()
               if (retryCookies) args.push('--cookies', retryCookies)
               if (['auto', 'fast', 'standard', 'deep', 'source_only'].includes(options.profile)) args.push('--profile', options.profile)
@@ -4506,7 +4518,7 @@ export function apply(ctx, config) {
           // it; leaving it as-is made a finished row read as still working.
           const rawState = job && job.state ? String(job.state) : ''
           const state = rawState === 'done' ? 'ready' : rawState
-          if (!state || state === row.state) return row
+          if (!state) return row
           return {
             ...row,
             state,
@@ -4660,26 +4672,39 @@ export function apply(ctx, config) {
       const parsed = JSON.parse(fs.readFileSync(target, 'utf8'))
       const job = parsed && parsed.ok ? parsed.job : null
       if (!job || !job.id) return null
-      // A live worker writes progress every stage (measured ~1 write/second), so a
-      // mirror older than 15s means the worker died without a final write. Falling
-      // back to the CLI reconciles the row (E_WORKER_LOST) and rewrites this mirror,
-      // so the card stops showing "running" within seconds instead of two minutes.
-      // A terminal mirror is durable despite age: treating an old `ready` as missing
-      // stalled campaigns forever (wave 2 never started).
       const state = String(job.state || '')
-      // Terminal mirrors are durable despite age. A queued job waits in the CLI's
-      // global ingest queue (up to 1800s) without writing, so a 5-minute window
-      // marked those rows "worker lost" while their worker was still waiting.
-      const staleAfterMs = ['ready', 'failed', 'canceled', 'cancelled', 'done'].includes(state)
-        ? Infinity
-        // The CLI may hold a job queued for up to 1800s; give it slack but keep
-        // a bound, or a worker killed while queued would be trusted forever.
-        : state === 'queued' ? 40 * 60 * 1000 : 15_000
-      if (Date.now() - stat.mtimeMs > staleAfterMs) return null
-      return job
+      const ageMs = Date.now() - stat.mtimeMs
+      if (['ready', 'failed', 'canceled', 'cancelled', 'done'].includes(state) || ageMs <= 15_000) return job
+      // Waiting and long analyses can go quiet between updates. A zero signal
+      // checks liveness so a quiet worker is not counted as a missing mirror.
+      const pid = parsed.worker_pid
+      if (Number.isInteger(pid) && pid > 0 && pid < 2 ** 31) {
+        try {
+          process.kill(pid, 0)
+          return job
+        } catch (error) {
+          return error?.code === 'EPERM' ? job : null
+        }
+      }
+      // Older mirrors do not carry a PID.
+      return state === 'queued' && ageMs <= 40 * 60 * 1000 ? job : null
     } catch {
       return null
     }
+  }
+
+  const jobProbes = new Map()
+  async function readJob(jobId) {
+    const mirror = readJobSidecar(jobId)
+    if (mirror) return { job: mirror, source: 'sidecar' }
+    if (!jobProbes.has(jobId)) {
+      const probe = runCli(['jobs', '--id', jobId, '--json'], 20000).then((out) => {
+        const payload = parseJsonObjectText(out.out)
+        return { job: jobFromCliPayload(payload), source: 'cli', missing: payload?.error?.code === 'E_JOB' }
+      }).finally(() => jobProbes.delete(jobId))
+      jobProbes.set(jobId, probe)
+    }
+    return jobProbes.get(jobId)
   }
 
   // Shape of a timed-out wait. The CLI answers E_TIMEOUT without the row, so this
@@ -4695,14 +4720,17 @@ export function apply(ctx, config) {
       ok: true,
       job_id: id,
       state,
-      still_running: true,
+      still_running: !['ready', 'done', 'failed', 'canceled', 'cancelled'].includes(state),
       waited_ms: waited,
     }
     if (mirror.stage) payload.stage = String(mirror.stage)
     if (mirror.message) payload.message = String(mirror.message)
     if (Number.isFinite(Number(mirror.progress))) payload.progress = Number(mirror.progress)
+    if (!payload.still_running) {
+      return { ...mirror, ...payload }
+    }
     payload.note = state === 'queued' || mirror.stage === 'queued'
-      ? '排队中：一次只运行一个入库任务，这个任务还没开始。不要反复轮询；先处理主视频，需要它时再用一次 wait_ms。'
+      ? '排队中：此视频正在等待处理，这个任务还没开始。不要反复轮询；先处理主视频，需要它时再用一次 wait_ms。'
       : '仍在处理。不要循环等待：只有结论必须依赖这个任务时再等一次（≤90s），否则先读已经完成的视频。'
     return payload
   }
@@ -4755,20 +4783,43 @@ export function apply(ctx, config) {
   }
   function uiSettingsCorrupt() { return uiSettingsProblem() !== null }
 
-  function writeUiSettings(settings) {
+  async function writeUiSettings(incoming) {
     const target = settingsPath()
-    const text = JSON.stringify(settings, null, 2) + '\n'
-    fs.mkdirSync(path.dirname(target), { recursive: true })
+    const lock = target + '.lock'
     const tmp = target + '.tmp-' + process.pid
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    const deadline = Date.now() + 2000
+    let handle
+    while (handle === undefined) {
+      try {
+        // Python's settings writer uses the same exclusive-create lock.
+        handle = fs.openSync(lock, 'wx')
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+        if (Date.now() >= deadline) throw Object.assign(new Error('Settings are being saved. Try again shortly.'), { status: 409 })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    }
     try {
-      fs.writeFileSync(tmp, text, 'utf8')
+      // Use the raw file so inherited configuration stays live.
+      const raw = readRawUiSettings()
+      const clean = sanitizeUiSettings({ ...raw, ...incoming })
+      const next = { ...raw }
+      for (const key of ['enabled', 'douyinSearch', 'searchPlatform', 'hardsubPriority', 'cacheTtlMs', 'cacheExpire', 'cacheDays', 'cacheLimitEnabled', 'cacheLimitGb', 'processLimit', 'accentColor', 'cookiesPath']) {
+        if (key === 'searchPlatform') {
+          if (key in incoming) {
+            if (clean.searchPlatform) next.searchPlatform = clean.searchPlatform
+            else delete next.searchPlatform
+          }
+          continue
+        }
+        if (key in incoming || key in raw) next[key] = clean[key]
+      }
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
       fs.renameSync(tmp, target)
-    } catch (e) {
-      // Some Windows overlays/antivirus reject replace-rename over an existing
-      // file. Falling back to a direct write keeps the settings page usable;
-      // the temp file is only removed after the direct write succeeds.
-      fs.writeFileSync(target, text, 'utf8')
+    } finally {
       try { fs.unlinkSync(tmp) } catch {}
+      try { fs.closeSync(handle) } finally { fs.unlinkSync(lock) }
     }
   }
 
@@ -4932,15 +4983,8 @@ function guardWrite(req, res) {
             // poll, and the card polls once a second for the life of a job. The
             // database stays authoritative, so a missing mirror falls back to the
             // CLI rather than showing stale numbers.
-            let job = readJobSidecar(id)
-            const source = job ? 'sidecar' : 'cli'
-            if (!job) {
-              const out = await runCli(['jobs', '--id', id, '--json'], 20000)
-              let parsed = null
-              try { parsed = JSON.parse(out.out) } catch { parsed = null }
-              job = jobFromCliPayload(parsed)
-              if (!job) return sendJson(res, 404, { error: (out.err || 'job not found').slice(0, 400) })
-            }
+            const { job, source, missing } = await readJob(id)
+            if (!job) return sendJson(res, missing ? 404 : 503, { error: missing ? 'job not found' : 'job status unavailable' })
             let overview = null
             if (wantOverview && job.video_id) {
               overview = await overviewFor(job.video_id, job)
@@ -5119,7 +5163,7 @@ function guardWrite(req, res) {
       // confirm.json), so each video needs its own token. One batch-wide token
       // started the first video and failed the second with E_CONFIRM_FIRST.
       const confirmToken = issueConfirmToken([candidate.video_id])
-      const args = ['ingest', source]
+      const args = ['ingest', source, '--media', 'auto']
       if (cookies) args.push('--cookies', cookies)
       // The token is issued by the Host for exactly this video; the CLI still
       // refuses an ingest that never came through a validated shortlist.
@@ -5131,6 +5175,7 @@ function guardWrite(req, res) {
         jobs.push({
           video_id: candidate.video_id,
           job_id: String(created.job_id),
+          state: created.state || 'queued',
           title: candidate.title || '',
           cover_url: candidate.cover_url || '',
           uploader: candidate.uploader || '',
@@ -5180,7 +5225,13 @@ function guardWrite(req, res) {
   __test.resetShortlistStarts = () => SHORTLIST_STARTS.clear()
   __test.discoveryLastPath = discoveryLastPath
   __test.discoveryStatusPath = discoveryStatusPath
-  const campaigns = createCampaignManager({ home: video2agentHome, startShortlistJobs, readJobSidecar })
+  const campaigns = createCampaignManager({
+    home: video2agentHome, startShortlistJobs, readJobSidecar,
+    readJob: async (id) => {
+      const { job, missing } = await readJob(id)
+      return job || (missing ? null : undefined)
+    },
+  })
   __test.campaigns = campaigns
   __test.timeoutPayload = timeoutPayload
   __test.setupStatus = setupStatus
@@ -5431,7 +5482,7 @@ function guardWrite(req, res) {
           started = {
             jobs: snap.items.filter((x) => x.job_id && x.state !== 'failed'),
             failed: snap.items.filter((x) => x.state === 'failed'),
-            queued: snap.items.filter((x) => x.state === 'queued'),
+            queued: snap.items.filter((x) => x.state === 'queued' && !x.job_id),
             reused: true,
           }
         }
@@ -5442,7 +5493,7 @@ function guardWrite(req, res) {
         started = {
           jobs: snap.items.filter((x) => x.job_id && x.state !== 'failed'),
           failed: snap.items.filter((x) => x.state === 'failed'),
-          queued: snap.items.filter((x) => x.state === 'queued'),
+          queued: snap.items.filter((x) => x.state === 'queued' && !x.job_id),
           reused: false,
         }
         if (campaign.status === 'running' && campaign.id) {
@@ -5720,9 +5771,8 @@ function guardWrite(req, res) {
             ? text.slice(0, 60000)
             : error.code === 'E_ACCOUNT_PARTIAL' && !text.trim().startsWith('{')
               ? text.slice(0, 60000) : ''
-        return [{ type: 'text', text: JSON.stringify({ ok: false, error, text: inner,
-          ...(ASR_SETUP_ERRORS.has(error.code) ? { setup_hint: ASR_SETUP_HINT } : {}),
-        }) }]
+          const setupHint = speechErrorSetup(error.code)
+          return [{ type: 'text', text: JSON.stringify({ ok: false, error, text: inner, setup_hint: setupHint }) }]
         }
         const blocks = [{ type: 'text', text }]
         // The frames the user is looking at are the same frames the model reads.
@@ -5863,7 +5913,23 @@ function guardWrite(req, res) {
       if (cliCommand === 'jobs' && structured && structured.code === 'E_TIMEOUT') {
         // commandArgs clamps the wait to 5-90s; report what actually elapsed.
         const waitedSeconds = Math.min(90, Math.max(5, Math.round((Number(args.wait_ms) || 0) / 1000)))
-        return { ok: true, text: JSON.stringify(timeoutPayload(args.job_id, waitedSeconds * 1000)) }
+        const payload = timeoutPayload(args.job_id, waitedSeconds * 1000)
+        if (payload.still_running) return { ok: true, text: JSON.stringify(payload) }
+        // The worker may finish between the last wait check and this mirror read.
+        const overview = payload.state === 'ready' && payload.video_id
+          ? await overviewFor(payload.video_id, payload) : null
+        const output = { ...payload, ok: payload.state !== 'failed' }
+        if (overview) output.overview = overview
+        const setupHint = subtitleLanguageSetup(overview) || (needsSpeechSetup(overview) && ASR_SETUP_HINT)
+        if (setupHint) output.setup_hint = setupHint
+        return { ok: output.ok, text: JSON.stringify(redactTextPaths(output)) }
+      }
+      if (cliCommand === 'jobs' && r.code === 0 && args.job_id) {
+        const job = jobFromCliPayload(parseJsonObjectText(raw))
+        if (job?.state === 'ready' && job.video_id) {
+          const overview = await overviewFor(job.video_id, job)
+          if (overview) text = JSON.stringify({ ...job, overview })
+        }
       }
       // discover is search-only. It returns candidates to the model but does not
       // publish a card: the model filters them and calls shortlist. This is what
@@ -6074,10 +6140,13 @@ function guardWrite(req, res) {
         }
       }
       const visualCommand = ['evidence', 'frames', 'digest', 'candidates'].includes(cliCommand)
-      if (ASR_SETUP_ERRORS.has(error?.code) || (r.code === 0 && ['ingest', 'jobs', 'overview', 'digest'].includes(cliCommand))) {
+      const errorSetupHint = speechErrorSetup(error?.code)
+      if (errorSetupHint || (r.code === 0 && ['ingest', 'jobs', 'overview', 'digest'].includes(cliCommand))) {
         const parsed = parseJsonObjectText(text)
-        if (parsed && (error || needsSpeechSetup(parsed.overview || parsed))) {
-          text = JSON.stringify({ ...parsed, setup_hint: ASR_SETUP_HINT })
+        if (parsed) {
+          const overview = parsed.overview || parsed
+          const setupHint = subtitleLanguageSetup(overview) || errorSetupHint || (needsSpeechSetup(overview) && ASR_SETUP_HINT)
+          if (setupHint) text = JSON.stringify({ ...parsed, setup_hint: setupHint })
         }
       }
       if (r.code === 0 && !visualCommand) {

@@ -271,6 +271,16 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         })
     transcript_chars = sum(len(str(seg.get("text") or "")) for seg in segments)
     low_text = (not segments) or (transcript_chars < 150)
+    analysis_metrics = (video.get("meta") or {}).get("analysis_metrics") or {}
+    transcript_source = (
+        "none"
+        if not segments
+        else (
+            (analysis_metrics.get("transcript_source") if isinstance(analysis_metrics, dict) else None)
+            or segments[0].get("source")
+            or "unknown"
+        )
+    )
     cues = _score_cues(ocr)
     payload: dict[str, Any] = {
         "ok": True,
@@ -278,6 +288,7 @@ def digest(cfg: Any, video_id: str, *, max_chars: int = 6000, max_frames: int = 
         "title": video.get("title"),
         "duration_ms": duration,
         "duration": _format_ms(duration),
+        "transcript_source": transcript_source,
         "transcript": transcript,
         "transcript_format": "lines" if compact else "objects",
         "transcript_truncated": next_start is not None,

@@ -152,6 +152,7 @@ class CaptionAudioVerifyTest(unittest.TestCase):
     def test_no_recognition_route_skips_audio_extraction(self):
         caption = "今天我们讲量化交易的基础知识，包括常见因子、回测方法和风险控制"
         with patch("video2agent.local_models.asr_runtime_available", return_value=False), \
+             patch("video2agent.fast_asr.fast_asr_runtime_available", return_value=False), \
              patch("video2agent.cloud.asr_ready", return_value=False), \
              patch("video2agent.caption_verify.extract_audio_windows") as extract:
             result = verify_caption_audio(self.video, _segments(caption), self.cfg, 70_000, caption_lang="zh")

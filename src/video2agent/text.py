@@ -615,7 +615,7 @@ def transcribe_with_faster_whisper(
     cached = whisper_cache_state(model_size)
     stop_watch = threading.Event()
     watcher: threading.Thread | None = None
-    if stage is not None and not cached["cached"]:
+    if stage is not None and not cached["cached"] and not local_files_only:
         stage(f"首次使用：下载语音模型 {model_size}（约 500MB，只需一次）")
 
         def _watch_download() -> None:
@@ -664,6 +664,8 @@ def transcribe_with_faster_whisper(
     out: list[dict[str, Any]] = []
     lang = getattr(info, "language", language)
     for seg in segments_iter:
+        if progress is not None:
+            progress(int(round(seg.end * 1000)))
         text = normalize_text(seg.text)
         if not text:
             continue
@@ -690,8 +692,6 @@ def transcribe_with_faster_whisper(
             "confidence": round(max(0.0, min(1.0, confidence)), 3),
             "words": words,
         })
-        if progress is not None:
-            progress(int(round(seg.end * 1000)))
     return out, lang
 
 

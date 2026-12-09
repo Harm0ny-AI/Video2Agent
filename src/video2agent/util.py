@@ -8,7 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
-from contextlib import contextmanager
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -82,21 +85,27 @@ def pid_alive(pid: int) -> bool:
     A detached worker can die without writing its terminal state; the job row then
     says `running` forever and the next ingest queues behind a ghost.
     """
-    if not pid:
+    if pid <= 0:
         return False
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
-        )
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             # ERROR_ACCESS_DENIED (5) means the process exists but is not ours to
             # query; treating that as dead would fail a live job.
-            return ctypes.windll.kernel32.GetLastError() == 5
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(wintypes.HANDLE(handle), ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
     try:
         os.kill(int(pid), 0)
         return True
@@ -343,6 +352,52 @@ def no_window_kwargs() -> dict[str, Any]:
     return {}
 
 
+def run_cancelable(
+    args: Sequence[str], *, timeout: float | None, check_cancel: Callable[[], None], **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """Wait for a child in bounded intervals and reap it on cancellation."""
+    check_cancel()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    with ExitStack() as captures:
+        output = {}
+        text_mode = any(kwargs.get(k) for k in ("text", "encoding", "errors", "universal_newlines"))
+        if os.name == "nt":
+            # Windows communicate() uses reader threads. A surviving writer
+            # can keep them blocked after the child exits, even during close().
+            # File-backed capture lets us wait on the process handle alone.
+            for name in ("stdout", "stderr"):
+                if kwargs.get(name) == subprocess.PIPE:
+                    options = {"encoding": kwargs.get("encoding"), "errors": kwargs.get("errors")} if text_mode else {}
+                    stream = captures.enter_context(tempfile.TemporaryFile(mode="w+t" if text_mode else "w+b", **options))
+                    output[name] = kwargs[name] = stream
+        child = subprocess.Popen(args, **kwargs)
+        try:
+            while True:
+                check_cancel()
+                remaining = 0.2 if deadline is None else deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(0.2, remaining))
+                    for stream in output.values():
+                        stream.seek(0)
+                    if "stdout" in output:
+                        stdout = output["stdout"].read()
+                    if "stderr" in output:
+                        stderr = output["stderr"].read()
+                    return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if child.poll() is None:
+                child.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=2.0)
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+
+
 @dataclass
 class RunResult:
     returncode: int
@@ -356,10 +411,14 @@ class RunResult:
 
 
 def run(cmd: Sequence[str], *, timeout: float | None = 120, cwd: str | Path | None = None,
-        check: bool = False, error_code: str = "E_COMMAND") -> RunResult:
+        check: bool = False, error_code: str = "E_COMMAND",
+        check_cancel: Callable[[], None] | None = None) -> RunResult:
     args = [str(c) for c in cmd]
     try:
-        proc = subprocess.run(args, timeout=timeout, **_subprocess_kwargs(cwd))
+        if check_cancel is None:
+            proc = subprocess.run(args, timeout=timeout, **_subprocess_kwargs(cwd))
+        else:
+            proc = run_cancelable(args, timeout=timeout, check_cancel=check_cancel, **_subprocess_kwargs(cwd))
     except FileNotFoundError as e:
         # The stem keeps "ffmpeg.exe" in the FFmpeg family: the docs tell Windows
         # users to point FFMPEG_BIN at the .exe, so a missing .exe must still be

@@ -13,6 +13,7 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image
 
+from . import lite_ocr
 from .errors import OcrFailed
 from .os_ocr import os_ocr_available, os_ocr_image
 from .text import normalize_text, tokens_for_search
@@ -31,7 +32,7 @@ def _sigmoid(x: float) -> float:
 _OCR_TRIED = False
 _OCR_AVAILABLE = False
 _OCR_TRIED_AT = 0.0
-_OCR_PROBE_KEY: tuple[Any, bool] | None = None
+_OCR_PROBE_KEY: tuple[Any, Any, bool] | None = None
 _OCR_KIND = ""
 # A failed import is retried after this long: a user who installs the OCR package
 # (or fixes a broken environment) must not need to restart the process.
@@ -50,8 +51,7 @@ def _is_ocr_noise(text: str) -> bool:
     return t in _OCR_NOISE
 
 
-def ocr_engine():
-    """Return the first available OCR backend and its callable."""
+def _rapidocr_engine():
     try:
         from rapidocr import RapidOCR  # type: ignore  # noqa: F401
         return "rapidocr", RapidOCR
@@ -60,7 +60,16 @@ def ocr_engine():
             from rapidocr_onnxruntime import RapidOCR  # type: ignore  # noqa: F401
             return "legacy", RapidOCR
         except Exception:
-            pass
+            return "", None
+
+
+def ocr_engine():
+    """Return the first available OCR backend and its callable."""
+    if lite_ocr.lite_ocr_runtime_available():
+        return "lite_ocr", lite_ocr.lite_ocr_image
+    kind, cls = _rapidocr_engine()
+    if kind:
+        return kind, cls
     if os_ocr_available():
         return "os_ocr", os_ocr_image
     return "", None
@@ -69,11 +78,12 @@ def ocr_engine():
 def ocr_available() -> bool:
     global _OCR_TRIED, _OCR_AVAILABLE, _OCR_TRIED_AT, _OCR_PROBE_KEY, _OCR_KIND
     with _OCR_LOCK:
-        key = (ocr_engine, os.environ.get("VIDEO2AGENT_DISABLE_OS_OCR") == "1")
+        key = (ocr_engine, lite_ocr.lite_ocr_runtime_available, os.environ.get("VIDEO2AGENT_DISABLE_OS_OCR") == "1")
         if _OCR_PROBE_KEY is not None and _OCR_PROBE_KEY != key:
             _OCR_TRIED = False
         now = time.monotonic()
-        if _OCR_TRIED and ((_OCR_AVAILABLE and _OCR_KIND != "os_ocr") or now - _OCR_TRIED_AT < _OCR_RETRY_SECONDS):
+        if _OCR_TRIED and ((_OCR_AVAILABLE and _OCR_KIND not in {"lite_ocr", "os_ocr"})
+                           or now - _OCR_TRIED_AT < _OCR_RETRY_SECONDS):
             return _OCR_AVAILABLE
         _OCR_TRIED = True
         _OCR_TRIED_AT = now
@@ -209,6 +219,35 @@ def _box_xywh(box: Any, w: int, h: int) -> list[float]:
         return [0.0, 0.0, 0.0, 0.0]
 
 
+def _lite_ocr_image(path: str | Path, engine: Callable, config_path: str | None) -> list[dict[str, Any]]:
+    if config_path:
+        _LOG.warning("Using built-in OCR because custom OCR requires RapidOCR")
+    boxes = engine(Path(path), max_side=1024, min_score=0.35)
+    if boxes is None:
+        if os_ocr_available():
+            return os_ocr_image(path)
+        raise OcrFailed("本地文字识别模型暂不可用")
+    if not boxes:
+        return []
+    with Image.open(path) as im:
+        w, h = im.size
+    out = []
+    for box in boxes:
+        text = normalize_text(box["text"])
+        score = box["confidence"]
+        if not text or score < 0.35 or _is_ocr_noise(text):
+            continue
+        x, y, width, height = box["bbox_norm"]
+        out.append({
+            "text": text,
+            "confidence": round(score, 3),
+            "bbox": [round(x * w, 2), round(y * h, 2), round(width * w, 2), round(height * h, 2)],
+            "bbox_norm": [x, y, width, height],
+        })
+    out.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+    return out
+
+
 def ocr_image(path: str | Path, config_path: str | None = None) -> list[dict[str, Any]]:
     """Read the text in one frame.
 
@@ -220,7 +259,13 @@ def ocr_image(path: str | Path, config_path: str | None = None) -> list[dict[str
         raise OcrFailed("未安装本地 OCR")
     try:
         backend = ocr_engine()
-        kind, _ = backend
+        if config_path and backend[0] == "lite_ocr":
+            custom_backend = _rapidocr_engine()
+            if custom_backend[0]:
+                backend = custom_backend
+        kind, reader = backend
+        if kind == "lite_ocr":
+            return _lite_ocr_image(path, reader, config_path)
         engine = _engine_for_thread(config_path, backend=backend)
         if kind == "os_ocr":
             return engine(path)

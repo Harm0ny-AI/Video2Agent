@@ -488,7 +488,7 @@ window.__ModuleLoader__.load({
     // A failed cover request must not leave an empty white box that collapses
     // the row. This inline placeholder is a play glyph on a neutral surface.
     const COVER_FALLBACK = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="54"><rect width="96" height="54" fill="#2c2c2e"/><path d="M38 17v20l18-10z" fill="#8b8172"/></svg>')
-    const DEFAULT_SETTINGS = { enabled: true, cacheTtlMs: 24 * 60 * 60 * 1000, cacheExpire: true, cacheDays: 7, cacheLimitEnabled: true, cacheLimitGb: 20, accentColor: '#0a84ff', processLimit: 10 }
+    const DEFAULT_SETTINGS = { enabled: true, searchPlatform: '', hardsubPriority: 'asr', douyinSearch: false, cacheTtlMs: 24 * 60 * 60 * 1000, cacheExpire: true, cacheDays: 7, cacheLimitEnabled: true, cacheLimitGb: 20, accentColor: '#0a84ff', processLimit: 10 }
     const SETTINGS_LISTENERS = new Set()
     let SETTINGS = null
 
@@ -1069,7 +1069,7 @@ window.__ModuleLoader__.load({
               etaMs: estimateEtaMs(job, pct, phase) || 0,
               durationMs: job.durationMs,
               positionMs: job.positionMs,
-              stage: phase === 'error' ? '遇到问题' : friendlyStage(job.stage),
+              stage: phase === 'error' ? '遇到问题' : phase === 'canceled' ? '已取消' : friendlyStage(job.stage, job.message),
               phase,
               errorMessage: phase === 'error' ? (job.errorMessage || job.errorCode || '视频处理失败') : undefined,
               remedy: phase === 'error' ? job.remedy || undefined : undefined,
@@ -1199,8 +1199,13 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function friendlyStage(stage) {
+    function friendlyStage(stage, message) {
       const key = String(stage || '').toLowerCase()
+      if (key === 'queued') return '排队中'
+      if (key === 'waiting_compute') return '等待继续分析'
+      if (message === '提取音频' || message === '云端语音识别' || message === '正在读取画面字幕') return message
+      const parts = /^Recognizing speech: (\d+\/\d+) parts\.$/.exec(String(message || ''))
+      if (parts) return '云端语音识别 · ' + parts[1]
       if (key.indexOf('transcrib') >= 0 || key.indexOf('asr') >= 0) return '正在听语音'
       if (key.indexOf('ocr') >= 0) return '正在读画面上的文字'
       if (key.indexOf('scene') >= 0 || key.indexOf('sampl') >= 0) return '正在找关键画面'
@@ -1229,7 +1234,9 @@ window.__ModuleLoader__.load({
 
     function sourceLabel(source) {
       if (source === 'asr') return '语音'
+      if (source === 'cloud_asr') return '云端语音'
       if (source === 'caption') return '字幕'
+      if (source === 'hardsub_ocr') return '画面字幕'
       if (source === 'ocr_track' || source === 'ocr') return '画面文字'
       if (source === 'visual_segment') return '视觉结构'
       return source || ''
@@ -1344,7 +1351,7 @@ window.__ModuleLoader__.load({
           createdAt: job.createdAt,
           pct: rawPct,
           etaMs: estimateEtaMs(job, rawPct, phase) || 0,
-          stage: phase === 'error' ? '遇到问题' : friendlyStage(job.stage),
+          stage: phase === 'error' ? '遇到问题' : phase === 'canceled' ? '已取消' : friendlyStage(job.stage, job.message),
           phase,
           errorMessage: phase === 'error' ? (job.errorMessage || job.errorCode || '视频处理失败') : undefined,
           remedy: phase === 'error' ? job.remedy || undefined : undefined,
@@ -2180,10 +2187,10 @@ window.__ModuleLoader__.load({
         // Optional: browser automation (Douyin login) and local OCR. Both are
         // Python extras; the card can install them without a terminal.
         ...(data.cli && data.cli.ok && data.browser
-          ? [{ key: 'browser', label: 'Playwright', item: data.browser, text: data.browser.ok ? (data.browser.version || '已装') : (data.browser.supported ? '未装' : '不支持') }]
+          ? [{ key: 'browser', label: '浏览器组件', item: data.browser, text: data.browser.ok ? (data.browser.version || '已装') : (data.browser.supported ? '未装' : '不支持') }]
           : []),
         ...(data.cli && data.cli.ok && data.ocr
-          ? [{ key: 'ocr', label: 'OCR', item: data.ocr, text: data.ocr.ok ? (data.ocr.version || '已装') : (data.ocr.supported ? '未装' : '不支持') }]
+          ? [{ key: 'ocr', label: 'OCR', item: data.ocr, text: data.ocr.ok ? (data.ocr.version || (data.ocr.engine_package === 'lite_ocr' ? 'PP-OCRv4' : '已装')) : (data.ocr.supported ? '未装' : '不支持') }]
           : []),
       ] : []
       const missing = items.filter((entry) => !(entry.item && entry.item.ok))
@@ -2288,7 +2295,7 @@ window.__ModuleLoader__.load({
       const chip = (entry) => {
         const ok = !!(entry.item && entry.item.ok)
         return h('span', { key: entry.key, 'data-vp-env-state': ok ? 'ok' : 'missing', 'data-vp-env-item': entry.key,
-          title: entry.item && entry.item.detail ? entry.item.detail : '',
+          title: entry.key === 'browser' ? '用于抖音登录' : (entry.item?.detail || ''),
           style: { display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '1px 7px', borderRadius: '999px',
             background: ok ? 'rgba(46,160,67,.10)' : 'rgba(217,83,79,.10)', color: ok ? '#1a7f37' : '#b42318',
             fontSize: '11px', lineHeight: '18px', whiteSpace: 'nowrap' } },
@@ -2403,7 +2410,17 @@ window.__ModuleLoader__.load({
       const saveTimer = React.useRef(null)
       const saveStateTimer = React.useRef(null)
       const pendingUi = React.useRef({})
-      React.useEffect(() => () => { if (saveStateTimer.current) clearTimeout(saveStateTimer.current) }, [])
+      const persistUiRef = React.useRef(null)
+      React.useEffect(() => () => {
+        if (saveStateTimer.current) clearTimeout(saveStateTimer.current)
+        if (saveTimer.current) {
+          clearTimeout(saveTimer.current)
+          saveTimer.current = null
+          const body = pendingUi.current
+          pendingUi.current = {}
+          if (persistUiRef.current && body && Object.keys(body).length) persistUiRef.current(body)
+        }
+      }, [])
       // A hydrate that lands while the user is editing must not overwrite the
       // draft: only sync while the draft is clean, and clear the flag once the
       // pending patch has been saved.
@@ -2825,6 +2842,14 @@ window.__ModuleLoader__.load({
         // failed read followed by one click overwrote the other three settings.
         const body = {}
         if ('enabled' in patch) body.enabled = !!patch.enabled
+        if ('searchPlatform' in patch) {
+          const sp = String(patch.searchPlatform || '').trim().toLowerCase()
+          body.searchPlatform = ['auto', 'youtube', 'bilibili', 'youtube_bilibili'].includes(sp) ? sp : ''
+        }
+        if ('hardsubPriority' in patch) {
+          body.hardsubPriority = String(patch.hardsubPriority || '').trim().toLowerCase() === 'ocr' ? 'ocr' : 'asr'
+        }
+        if ('douyinSearch' in patch) body.douyinSearch = !!patch.douyinSearch
         if ('cacheTtlMs' in patch) body.cacheTtlMs = Number(patch.cacheTtlMs) || 24 * 60 * 60 * 1000
         if ('cacheExpire' in patch) body.cacheExpire = !!patch.cacheExpire
         if ('cacheDays' in patch) body.cacheDays = Math.max(1, Math.min(365, Number(patch.cacheDays) || 7))
@@ -2874,6 +2899,7 @@ window.__ModuleLoader__.load({
           setSaveState('error')
         }
       }
+      persistUiRef.current = persistUi
       const updateUi = (patch) => {
         const next = { ...draft, ...patch }
         draftDirty.current = true
@@ -2939,7 +2965,11 @@ window.__ModuleLoader__.load({
       const ocrLocal = models.ocr || {}
       const ocrLocalAvailable = models.state === 'ready' && !!ocrLocal.available
       const ocrBuiltinLabel = ocrLocalAvailable
-        ? (ocrLocal.zero_install ? '系统内置' : '本地高精度（内置）')
+        ? (ocrLocal.engine_package === 'lite_ocr'
+          ? 'PP-OCRv4（内置）'
+          : ocrLocal.zero_install
+            ? '系统内置'
+            : '本地高精度（内置）')
         : '需要先安装本地画面识字'
 
       return h('div', { 'data-vp-settings': '', 'data-loading': (cloud.state === 'loading' || models.state === 'loading') ? '1' : undefined },
@@ -3252,11 +3282,11 @@ window.__ModuleLoader__.load({
             : null,
           douyin.state === 'failed' ? h('div', { 'data-vp-warn': 'err', role: 'alert', style: { marginTop: '8px' } },
             /playwright/i.test(douyin.error || '')
-              ? '缺少 Playwright；请先在上方「环境检查」里安装 Playwright。'
+              ? '请先在上方「环境检查」里安装浏览器组件。'
               : (douyin.error || '登录失败，请重试。')) : null,
           douyin.state === 'error' ? h('div', { 'data-vp-warn': 'err', role: 'alert', style: { marginTop: '8px' } },
             /playwright/i.test(douyin.error || '')
-              ? '缺少 Playwright；请先在上方「环境检查」里安装 Playwright。'
+              ? '请先在上方「环境检查」里安装浏览器组件。'
               : (douyin.error || '读取抖音登录状态失败，稍后再试。')) : null,
           h('div', { 'data-vp-douyin-actions': '' },
             h('button', { 'data-vp-douyin-btn': '', onClick: douyinStart, disabled: douyin.busy || (douyin.state === 'waiting' && !douyin.logged_in) },
@@ -3301,6 +3331,22 @@ window.__ModuleLoader__.load({
             h('option', { value: 'youtube' }, 'YouTube'),
             h('option', { value: 'youtube_bilibili' }, 'YouTube + B 站')
           )
+        ),
+        h('div', { 'data-vp-settings-row': '', style: { flexDirection: 'column', alignItems: 'stretch', gap: '6px' } },
+          h('label', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '6px 16px' } },
+            h('span', {}, '无字幕视频优先方式'),
+            h('select', {
+              value: draft.hardsubPriority === 'ocr' ? 'ocr' : 'asr',
+              onChange: (e) => updateUi({ hardsubPriority: e.target.value }),
+              'aria-describedby': 'vp-hardsub-priority-hint',
+              style: { maxWidth: '100%', padding: '5px 8px', borderRadius: '8px' },
+            },
+              h('option', { value: 'asr' }, '语音识别优先（画面字幕兜底）'),
+              h('option', { value: 'ocr' }, '画面字幕优先（语音识别兜底）')
+            )
+          ),
+          h('div', { id: 'vp-hardsub-priority-hint', 'data-vp-muted': '', style: { fontSize: '11px' } },
+            '仅在视频没有自带字幕且已配置语音识别时生效；未配置语音识别时自动尝试画面字幕。')
         ),
         h('div', { 'data-vp-settings-row': '', 'data-vp-douyin-search': '', style: { flexDirection: 'column', alignItems: 'stretch', gap: '6px' } },
           h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', cursor: 'pointer' } },
@@ -3658,7 +3704,7 @@ window.__ModuleLoader__.load({
         positionMs: job.position_ms,
         phase,
         pct,
-        stage: phase === 'ready' ? '已完成' : (state === 'canceled' || state === 'cancelled') ? '已取消' : phase === 'error' ? '遇到问题' : friendlyStage(job.stage),
+        stage: phase === 'ready' ? '已完成' : phase === 'canceled' ? '已取消' : phase === 'error' ? '遇到问题' : friendlyStage(job.stage, job.message),
         errorMessage: phase === 'error' ? ((state === 'canceled' || state === 'cancelled') ? '已取消' : (job.error_message || '视频处理失败')) : undefined,
         remedy: phase === 'error' ? job.remedy : undefined,
         transcript: overview && overview.metrics ? overview.metrics.transcript_source : undefined,
@@ -3964,7 +4010,7 @@ window.__ModuleLoader__.load({
               if (!response.ok) {
                 // Transient failures cannot confirm a state or overwrite the
                 // last confirmed progress. Retry on the next poll.
-                if (response.status !== 404) return
+                if (response.status !== 404 || terminal(job.state)) return
                 misses[job.job_id] = (misses[job.job_id] || 0) + 1
                 if (misses[job.job_id] >= 3) {
                   next[job.job_id] = {
@@ -3981,6 +4027,7 @@ window.__ModuleLoader__.load({
               const live = data && data.job
               const state = live && (live.state === 'done' ? 'ready' : live.state)
               if (!liveState(state) && !terminal(state)) return
+              if (terminal(job.state) && !job.lost && !terminal(state)) return
               next[job.job_id] = {
                 state,
                 stage: live.stage || job.stage,
@@ -4206,9 +4253,10 @@ window.__ModuleLoader__.load({
           const label = state === 'ready' ? '已完成'
             : state === 'failed' ? '失败'
               : (state === 'canceled' || state === 'cancelled') ? '已取消'
-                : state === 'queued' ? '排队中'
-                  : isCanceling ? '取消中'
-                    : '正在处理'
+                : isCanceling ? '取消中'
+                  : state === 'queued' ? '排队中'
+                    : ['transcribing', 'waiting_compute'].includes(job.stage)
+                      ? friendlyStage(job.stage, job.message) : '正在处理'
           const tone = state === 'ready' ? 'ok'
         : state === 'failed' || state === 'canceled' || state === 'cancelled' || state === 'queued' ? 'muted' : 'run'
           const cover = coverFor(job)

@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import uuid4
 
 from .text import tokens_for_search
-from .util import now_iso, pid_alive, stable_id
+from .util import now_iso, pid_alive, stable_id, try_file_lock
 
 SCHEMA_VERSION = 6
 
@@ -217,7 +218,6 @@ class Database:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fresh = not self.path.exists() or self.path.stat().st_size == 0
         self.conn = sqlite3.connect(str(self.path), timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
@@ -226,22 +226,32 @@ class Database:
         # made read-only calls (e.g. `jobs --id` polling) contend with an active
         # ingest for the write lock; polls then blocked for seconds. Only touch
         # the schema when the database is new or older than this code.
-        if fresh:
+        if self._stored_version() < SCHEMA_VERSION:
             try:
-                self.conn.executescript(SCHEMA)
-            except sqlite3.OperationalError:
-                self.conn.execute("PRAGMA journal_mode=WAL")
-                self.conn.executescript(SCHEMA.replace("PRAGMA journal_mode=WAL;", ""))
-            self._migrate()
-        elif self._stored_version() < SCHEMA_VERSION:
-            self.conn.executescript(SCHEMA)
-            self._migrate()
-        self.conn.commit()
+                self._initialize()
+            except Exception:
+                self.conn.close()
+                raise
         try:
             # Cheap when the index is current; a title search is useless otherwise.
             self.backfill_video_fts()
         except sqlite3.OperationalError:
             pass
+
+    def _initialize(self) -> None:
+        deadline = time.monotonic() + 30
+        lock = self.path.with_name(f"{self.path.name}.schema.lock")
+        while True:
+            with try_file_lock(lock) as acquired:
+                if acquired:
+                    if self._stored_version() < SCHEMA_VERSION:
+                        self.conn.executescript(SCHEMA)
+                        self._migrate()
+                        self.conn.commit()
+                    return
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("Timed out waiting for database initialization")
+            time.sleep(0.05)
 
     def _stored_version(self) -> int:
         try:
@@ -455,9 +465,10 @@ class Database:
                 return
             target = self.path.parent / "jobs" / f"{job_id}.json"
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".tmp")
+            tmp = target.with_suffix(f".{uuid4().hex}.tmp")
             payload = {
                 "ok": True,
+                "worker_pid": row.get("pid"),
                 "job": {
                     key: row.get(key) for key in (
                         "id", "state", "stage", "progress", "message", "position_ms",
@@ -465,12 +476,22 @@ class Database:
                         # `remedy` and `source` are read by the card: without them a
                         # failed job loses its remedy and the resolve-cache lookup
                         # for the cover never matches.
-                        "remedy", "source", "created_at", "updated_at",
+                        "remedy", "source", "created_at", "updated_at", "finished_at",
                     )
                 },
             }
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, target)
+            try:
+                for attempt in range(4):
+                    try:
+                        os.replace(tmp, target)
+                        break
+                    except PermissionError:
+                        if attempt == 3:
+                            raise
+                        time.sleep(0.01)
+            finally:
+                tmp.unlink(missing_ok=True)
         except OSError:
             # A read-only home must not turn a progress update into a failure.
             return
@@ -483,7 +504,7 @@ class Database:
 
         Reading a job must not write one (a read-only DB, or a UI polling while the
         worker reports progress, would otherwise turn a live job into a failure).
-        Only the command that *lists* jobs calls this.
+        Polling calls this explicitly. The update is conditional on the job still being active.
         """
         job = self.get_job(job_id)
         try:
@@ -492,18 +513,23 @@ class Database:
             pid = 0
         state = str(job.get("state") or "") if job else ""
         if job and state in ("running", "queued") and pid and not pid_alive(pid):
-            # A queued worker waiting in the CLI's ingest slot holds a real pid, so
-            # a dead pid means the row is dead too. Leaving a killed *queued* job
-            # untouched made the table show 排队中 forever.
+            # A waiting worker also has a PID. A dead worker cannot finish its job.
             # Conditional: a worker that finished between the check and here must not
             # be rewritten from ready to failed (reproduced in review).
-            self.conn.execute(
-                "UPDATE jobs SET state='failed', error_code='E_WORKER_LOST', "
+            updated = self.conn.execute(
+                "UPDATE jobs SET state='failed', stage='failed', error_code='E_WORKER_LOST', "
                 "error_message='worker 进程已退出，任务没有正常结束', "
-                "remedy='重新 ingest 或重试该任务。', stage=NULL, message=NULL, "
+                "remedy='请重新提交视频。', message=NULL, "
                 "finished_at=? WHERE id=? AND state IN ('running', 'queued')",
                 [now_iso(), job_id],
             )
+            if updated.rowcount and job.get("video_id"):
+                # A new worker may already be analyzing the same video.
+                self.conn.execute(
+                    "UPDATE videos SET status='failed' WHERE id=? AND status='analyzing' "
+                    "AND json_valid(meta_json) AND json_extract(meta_json, '$.analysis_job_id')=?",
+                    [job["video_id"], job_id],
+                )
             self.conn.commit()
             self._write_job_sidecar(job_id)
             job = self.get_job(job_id)
@@ -590,6 +616,11 @@ class Database:
         if commit:
             self.conn.commit()
         return count
+
+    def replace_segments(self, video_id: str, segments: list[dict[str, Any]], *, commit: bool = True) -> None:
+        self.conn.execute("DELETE FROM segment_fts WHERE video_id=?", [video_id])
+        self.conn.execute("DELETE FROM segments WHERE video_id=?", [video_id])
+        self.insert_segments(video_id, segments, commit=commit)
 
     def insert_scenes(self, video_id: str, scenes: list[dict[str, Any]], *, commit: bool = True) -> int:
         for s in scenes:

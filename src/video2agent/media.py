@@ -3,18 +3,25 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import re
+import subprocess
 import tempfile
+import threading
+import time
 import urllib.request
 import wave
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from .ffmpeg_tools import require_tool as require_media_tool
-from .util import Video2AgentError, ensure_dir, run, which
+from .util import Video2AgentError, ensure_dir, no_window_kwargs, run, which
 
 
 def _ffmpeg(*, home: Path | None = None, auto_install: bool = False) -> str:
@@ -41,14 +48,16 @@ def _fps(value: str | None) -> float | None:
         return None
 
 
-def probe(path: str | Path, *, home: Path | None = None) -> dict[str, Any]:
+def probe(
+    path: str | Path, *, home: Path | None = None, check_cancel: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     p = Path(path)
     if not p.exists():
         raise Video2AgentError("E_NOT_FOUND", f"Video not found: {p}", "Check the path.")
     res = run([
         _ffprobe(home=home, auto_install=True), "-v", "error", "-print_format", "json",
-        "-show_format", "-show_streams", str(p),
-    ], timeout=60, check=True, error_code="E_PROBE")
+        "-show_format", "-show_streams", "-show_chapters", str(p),
+    ], timeout=60, check=True, error_code="E_PROBE", check_cancel=check_cancel)
     try:
         data = json.loads(res.stdout)
     except json.JSONDecodeError as e:
@@ -91,25 +100,34 @@ def probe(path: str | Path, *, home: Path | None = None) -> dict[str, Any]:
         "audio_streams": len(audio_streams),
         "subtitle_streams": len(subtitle_streams),
         "rotation": rotation,
+        "video_stream_index": v.get("index"),
         "title": tags.get("title") or p.stem,
         "tags": tags,
+        "chapters": data.get("chapters") or [],
         "format_name": fmt.get("format_name"),
         "bit_rate": fmt.get("bit_rate"),
     }
 
 
-def extract_audio(video_path: str | Path, out_path: str | Path, *, audio_index: int = 0, home: Path | None = None) -> Path:
+def extract_audio(video_path: str | Path, out_path: str | Path, *, audio_index: int = 0, home: Path | None = None,
+                  check_cancel: Callable[[], None] | None = None) -> Path:
     out = Path(out_path)
     ensure_dir(out.parent)
     if out.exists() and out.stat().st_size > 0:
         return out
-    res = run([
-        _ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(video_path), "-map", f"0:a:{audio_index}?",
-        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out),
-    ], timeout=1200)
-    if not res.ok or not out.exists() or out.stat().st_size == 0:
-        raise Video2AgentError("E_AUDIO", "Could not extract audio.", "Check whether the video has an audio track.")
+    temporary = out.with_name(f".{out.stem}-{uuid4().hex}{out.suffix}")
+    try:
+        res = run([
+            _ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video_path), "-map", f"0:a:{audio_index}?",
+            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(temporary),
+        ], timeout=1200, check_cancel=check_cancel)
+        if not res.ok or not temporary.exists() or temporary.stat().st_size == 0:
+            raise Video2AgentError("E_AUDIO", "Could not extract audio.", "Check whether the video has an audio track.")
+        os.replace(temporary, out)
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
     return out
 
 
@@ -151,7 +169,8 @@ def extract_audio_windows(
 
 
 def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
-                  *, width: int | None = 1280, fmt: str = "jpg", exact: bool = True, home: Path | None = None) -> Path:
+                  *, width: int | None = 1280, fmt: str = "jpg", exact: bool = True, home: Path | None = None,
+                  check_cancel: Callable[[], None] | None = None) -> Path:
     if not Path(video_path).is_file():
         raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_path}", "Check the path.")
     out = Path(out_path)
@@ -170,14 +189,14 @@ def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
     if fmt.lower() in ("jpg", "jpeg"):
         cmd += ["-q:v", "2"]
     cmd += [str(out)]
-    res = run(cmd, timeout=120)
+    res = run(cmd, timeout=120, check_cancel=check_cancel)
     if not res.ok or not out.exists():
         # Fallback: fast seek at target.
         cmd2 = [_ffmpeg(home=home, auto_install=True), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{at_s:.3f}", "-i", str(video_path), "-frames:v", "1", "-an"]
         if width and width > 0:
             cmd2 += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]
         cmd2 += [str(out)]
-        res = run(cmd2, timeout=120)
+        res = run(cmd2, timeout=120, check_cancel=check_cancel)
     if not res.ok or not out.exists():
         raise Video2AgentError("E_FRAME", f"Could not extract frame at {at_ms} ms.", "Try a smaller width or check the video.")
     return out
@@ -185,7 +204,9 @@ def extract_frame(video_path: str | Path, at_ms: int, out_path: str | Path,
 
 def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: str | Path,
                          *, width: int | None = 1280, fmt: str = "jpg",
-                         prefix: str = "batch", home: Path | None = None) -> dict[int, Path]:
+                         prefix: str = "batch", home: Path | None = None,
+                         check_cancel: Callable[[], None] | None = None,
+                         video_stream_index: int | None = None) -> dict[int, Path]:
     """Extract several frames in one ffmpeg process, exactly like `extract_frame`.
 
     Nearby frames can share a decoder after one seek. Each output still
@@ -205,17 +226,18 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
         seeks = [max(0, t - 2000) for t in (times[:1] if shared else times)]
         cmd = base.copy()
         for seek in seeks:
-            cmd += ["-ss", f"{seek / 1000:.3f}", "-i", str(video_path)]
+            cmd += ["-ss", f"{seek / 1000:.3f}", "-threads", "1", "-i", str(video_path)]
         for index, (t, out_path) in enumerate(zip(times, files)):
             input_index = 0 if shared else index
             cmd += ["-ss", f"{(t - seeks[input_index]) / 1000:.3f}"]
             if width and width > 0:
                 cmd += ["-vf", f"scale=w='min(iw,{int(width)})':h=-2"]
-            cmd += ["-map", f"{input_index}:v:0", "-frames:v", "1", "-an"]
+            stream = "v:0" if video_stream_index is None else str(video_stream_index)
+            cmd += ["-map", f"{input_index}:{stream}", "-frames:v", "1", "-an"]
             if fmt.lower() in ("jpg", "jpeg"):
                 cmd += ["-q:v", "2"]
-            cmd += [str(out_path)]
-        res = run(cmd, timeout=120 + len(times) * 10)
+            cmd += ["-threads:v", "1", str(out_path)]
+        res = run(cmd, timeout=120 + len(times) * 10, check_cancel=check_cancel)
         if res.ok and all(path.exists() and path.stat().st_size for path in files):
             return dict(zip(times, files))
         for path in files:
@@ -223,12 +245,122 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
     return {}
 
 
-def scene_times(video_path: str | Path, threshold: float = 0.05, *, home: Path | None = None) -> list[float]:
+def _display_crop(
+    info: dict[str, Any], roi: tuple[float, float, float, float],
+) -> tuple[int, int, int, int, int, int]:
+    x, y, w, h = roi
+    if (not all(map(math.isfinite, roi)) or min(x, y) < 0 or min(w, h) <= 0
+            or x + w > 1.000001 or y + h > 1.000001):
+        raise ValueError("The subtitle region must fit inside the picture.")
+    width, height = info["width"], info["height"]
+    if info.get("rotation", 0) % 180 == 90:
+        width, height = height, width
+    if min(width, height) <= 0:
+        raise Video2AgentError("E_PROBE", "The video has no readable picture.")
+    height_px = math.ceil(h * height)
+    pad_x, pad_y = max(12, int(height_px * 0.35)), max(8, int(height_px * 0.25))
+    left = max(0, math.floor(x * width) - pad_x)
+    top = max(0, math.floor(y * height) - pad_y)
+    crop_w = min(width, math.ceil((x + w) * width) + pad_x) - left
+    crop_h = min(height, math.ceil((y + h) * height) + pad_y) - top
+    return left, top, crop_w, crop_h, width, height
+
+
+def iter_cropped_frames(
+    video_path: str | Path, *, roi: tuple[float, float, float, float], fps: float = 1.5,
+    home: Path | None = None, check_cancel: Callable[[], None] | None = None,
+    max_frames: int | None = None,
+) -> Iterator[tuple[int, int, bytes, int, int]]:
+    """Yield zero-based RGB samples on a uniform display-time grid."""
+    if not math.isfinite(fps) or fps <= 0 or (max_frames is not None and max_frames < 0):
+        raise ValueError("Invalid frame sampling settings.")
+    if max_frames == 0:
+        return
+    if check_cancel:
+        check_cancel()
+    info = probe(video_path, home=home, check_cancel=check_cancel)
+    left, top, crop_w, crop_h, _, _ = _display_crop(info, roi)
+    stream = info.get("video_stream_index")
+    video_filter = (
+        f"crop={crop_w}:{crop_h}:{left}:{top}:exact=1,"
+        f"setpts=PTS-STARTPTS,fps={fps:.12g}:start_time=0:eof_action=pass"
+    )
+    cmd = [_ffmpeg(home=home, auto_install=True), "-nostdin", "-v", "error", "-i", str(video_path),
+           "-map", f"0:{stream}" if stream is not None else "0:V:0", "-an", "-sn",
+           "-vf", video_filter, "-pix_fmt", "rgb24", "-threads:v", "1"]
+    if max_frames is not None:
+        cmd += ["-frames:v", str(max_frames)]
+    cmd += ["-f", "rawvideo", "pipe:1"]
+    if check_cancel:
+        check_cancel()
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **no_window_kwargs())
+    assert process.stdout is not None
+    stdout = process.stdout
+    frames: queue.Queue[bytes | OSError] = queue.Queue(maxsize=1)
+    stop = threading.Event()
+    frame_bytes = crop_w * crop_h * 3
+
+    def read_frames() -> None:
+        while not stop.is_set():
+            try:
+                packet = stdout.read(frame_bytes)
+            except OSError as exc:
+                packet = exc
+            while not stop.is_set():
+                try:
+                    frames.put(packet, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(packet, OSError) or len(packet) != frame_bytes:
+                return
+
+    reader = threading.Thread(target=read_frames, daemon=True)
+    reader.start()
+    index = 0
+    try:
+        while max_frames is None or index < max_frames:
+            deadline = time.monotonic() + 60
+            while True:
+                if check_cancel:
+                    check_cancel()
+                try:
+                    raw = frames.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Reading video frames timed out.") from None
+            if isinstance(raw, OSError):
+                raise raw
+            if not raw:
+                if process.wait(timeout=5):
+                    raise OSError("Could not read the video frames.")
+                break
+            if len(raw) != frame_bytes:
+                raise OSError("A video frame could not be read completely.")
+            yield index, round(index * 1000 / fps), raw, crop_w, crop_h
+            index += 1
+    finally:
+        stop.set()
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        reader.join()
+        stdout.close()
+
+
+def scene_times(video_path: str | Path, threshold: float = 0.05, *, home: Path | None = None,
+                check_cancel: Callable[[], None] | None = None) -> list[float]:
     expr = f"select=gt(scene\\,{threshold}),showinfo"
     res = run([
         _ffmpeg(home=home, auto_install=True), "-hide_banner", "-i", str(video_path), "-filter:v", expr,
         "-an", "-sn", "-f", "null", "-",
-    ], timeout=1800)
+    ], timeout=1800, check_cancel=check_cancel)
     text = (res.stderr or "") + "\n" + (res.stdout or "")
     times = []
     for m in re.finditer(r"pts_time:([0-9]+(?:\.[0-9]+)?)", text):

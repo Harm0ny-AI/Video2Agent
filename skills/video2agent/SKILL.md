@@ -20,15 +20,12 @@ seeing it.
 
 ## When video is the better source
 
-A question need not be "about a video" to be best answered by one: a game's
-new-season tier list or loadout (新赛季枪械排行、配装), a product review, a
-recipe, a route, a breaking visual topic. Call `find` on Bilibili/Douyin (or
-search the library) before answering from memory. Never present a stale season as current:
-check the upload date and patch in the title, and say when the video predates it.
+Use `find` for questions best answered by video, including game loadouts (新赛季枪械排行、配装),
+reviews and tutorials. Check the upload date and patch for time-sensitive advice.
 
 ## Call it directly
 
-Call `video2agent` as a top-level tool; never shell out to the CLI. Use `run_code` only when no top-level tool exists. Answer in chat unless the user asks to export.
+Call `video2agent` directly. Use `run_code` only when no top-level tool exists. Answer in chat unless the user asks to export.
 
 ## The eight commands
 
@@ -47,11 +44,13 @@ Call `video2agent` as a top-level tool; never shell out to the CLI. Use `run_cod
 
 ### 1. Find
 
-`find` with `query` (`auto`: ZH→Bilibili, EN→YouTube w/ Bilibili fallback; pass `scope` `"youtube"`/`"bilibili"`/`"youtube_bilibili"`/`"douyin"`/`"all"` as needed; don't web-search on login challenges). Filter by uploader/date. Pass only recommended ids in `default_selected` (+ `primary`, `video_ids`; over `processLimit` → `campaign:true`). Resolve a `url` before `ingest`.
+Use `find(query)` or preview a link with `find(url)`. Set `scope` to narrow the platforms. Pass recommended IDs in `default_selected` with `primary` and `video_ids`. Use `campaign:true` for more than one batch.
 
 ### 2. Ingest
 
-`ingest(source)` starts a video. Wait with `job_id` + `wait_ms` (max 90s, never loop `queued`). For speech use `scope:"transcript"`; once `transcript_ready:true`, `read` works immediately. Omit `scope` for full visual analysis. Wrong ASR language → `ingest(language)`.
+`ingest(source)` starts a video. Wait with `job_id` + `wait_ms` (max 90s). While one video is queued or running, read the other finished videos. Use `read` when captions are ready. Ask for a frame or digest when visuals matter. Wrong speech recognition language → `ingest(language)`.
+
+Use available titles, descriptions and chapters when speech is unavailable. Fetch frames when they can answer the question. Use `find(url, community:true)` for audience reactions and attribute those reactions separately from video evidence.
 
 ### 3. Read
 
@@ -62,18 +61,21 @@ timestamped transcript/OCR lines, keyframes, scene cuts, and coverage. Then:
   reply carries `next_start_ms`, so continue instead of asking for the whole file.
 - compare 2-10 videos → `read` (`scope:"compare"`) with `compare_video_ids` and
   `aspects`.
-- the words may differ (ASR spellings, 计费/收费/价格) → pass 2-8 `queries`
-  variants to `find` (`scope:"library"`) in one call. A single literal query is
-  the commonest cause of a false "it is not in the video".
+- Search across spelling and phrasing variants with 2–8 `queries` in `find(scope:"library")`.
 - a zero-hit search is not proof: read `NO_MATCH`, `OCR_NOT_INDEXED`,
   `OCR_INDEX_PARTIAL`; they say whether the text was ever read.
 
 ### 3b. Short-video fast path
 
-For speech clips under ~6 min, call `read` first. If `next_start_ms` appears,
+For speech clips under ~6 min, use the complete transcript preview when present
+or call `read`. If `next_start_ms` appears,
 search with `find(scope:"library")`. Use `outline(detail:"digest")` for structure,
 on-screen text, or visuals (3×3 sheet + `visual_highlights`). Answer directly
 when the transcript or digest suffices.
+
+- **Tutorial to notes**: list the steps and prerequisites with timestamps. Verify settings or gestures from the frames.
+- **Compare videos**: start the relevant videos together and use the same criteria for each. Cite the source and timestamp for each claim.
+- **Favorites or playlists**: preview the list, pick the relevant entries, and answer from those videos. Expand an attached playlist with `find(url, playlist:true)`.
 
 ### 4. Look (evidence / frames)
 
@@ -108,7 +110,7 @@ loop state, and capture quality.
 
 ### 6. Account and export
 
-`admin` `account` reads Bilibili favorites/history/folders; writes are CLI-only.
+`admin` `account` reads Bilibili favorites, history and folders.
 `admin` `douyin`: `douyin_action:"me|profile|videos|status|profiles"`; one via
 `douyin_url`, 1-10 via `douyin_urls` (per-row errors), ids from `find`'s `profile_url`.
 `admin` `admin_action:"export"` writes a knowledge pack only when asked.
@@ -118,12 +120,10 @@ loop state, and capture quality.
 - **Never send local paths to the answer.** Use `image_urls` / `image_markdown`
   (only `image_attached: true` positions are real images); a raw path renders a
   broken placeholder.
-- **A time at or past the media end is `E_OUT_OF_RANGE`**, not an empty success;
-  the error carries the media length. A bare number in `at`/`start` means
+- **Refer to the media length** when a timestamp is outside the video. A bare number in `at`/`start` means
   **seconds**; write `1234ms` or `HH:MM:SS.mmm` for milliseconds.
-- **Failures are answers.** On `{ok:false,error:{code,message,remedy}}`, report the
-  code and remedy; never invent content or retry silently.
-- **Speech setup.** Answer with available evidence first. If missing speech recognition blocks the answer, offer local (private, SenseVoice ~229 MB) or cloud (no local download). After explicit consent, call `admin` with `admin_action:"setup-local-asr"` for local, or guide the user to Settings → Cloud. Skip setup for ready captions or silent videos. Get consent before installing or opening Settings.
+- **Explain failures in plain language.** Use the available evidence and share an actionable remedy when appropriate.
+- **Speech setup.** Answer with available evidence first. If missing speech recognition blocks the answer, offer local (private, SenseVoice ~229 MB) or cloud (no local download). After explicit consent, call `admin` with `admin_action:"setup-local-asr"` for local, or guide the user to Settings → Cloud. Skip setup when captions or burned-in subtitles are ready, or for silent videos. Get consent before installing or opening Settings.
 - **Text first, images second.** `transcript`/`search` answer most questions;
   every image costs tokens. Default `images:2`, use 0 or 1 when text suffices.
 - **A picture and its text come from the same frame** — trust `ocr_frame_ms`.
@@ -133,12 +133,10 @@ loop state, and capture quality.
   `frames(sheet:true)`, and `count:1` zoom. Skip admin and repeated text searches
   on videos without a transcript. Stop after 2–3 full-range sheets (≤4 images)
   if the target is absent.
-- **Do not call a tool for every video**: the transcript answers content;
-  `perceive` is for temporal/UI questions.
 
 ## References
 
-- `references/commands.md` — the 8 verbs → CLI mapping and every flag.
+- `references/commands.md` — arguments for each command.
 - `references/evidence.md` — evidence payload fields and citation format.
 - `references/visual-types.md` — what frames can and cannot answer.
 - `references/dsh.md` — DSH rendering rules.

@@ -170,6 +170,20 @@ class LocalModelTest(unittest.TestCase):
         self.assertTrue(ocr["extra_available"])
         self.assertIn("engine_package", ocr)
 
+    def test_lite_ocr_status_reports_builtin_backend(self):
+        with (
+            patch.object(local_models, "ocr_engine", return_value=("lite_ocr", None)),
+            patch.object(local_models, "os_ocr_info") as system_info,
+        ):
+            ocr = local_models.status(self.cfg)["ocr"]
+        self.assertTrue(ocr["available"])
+        self.assertTrue(ocr["zero_install"])
+        self.assertEqual(ocr["engine"], "Built-in OCR")
+        self.assertEqual(ocr["engine_package"], "lite_ocr")
+        self.assertEqual(ocr["model"], "PP-OCRv4")
+        self.assertEqual(ocr["version"], "")
+        system_info.assert_not_called()
+
     def test_custom_local_ct2_path_is_recognized_and_selected(self):
         model = Path(self.tmp.name) / "my-ct2"
         model.mkdir()

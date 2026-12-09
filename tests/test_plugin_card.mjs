@@ -249,12 +249,13 @@ if (!structuredText.includes('Install video2agent')) throw new Error('structured
 const evidence = captured.component({
   block: {
     call: { argsRaw: JSON.stringify({ command: 'evidence' }) },
-    content: [{ type: 'text', text: JSON.stringify({ title: 'demo', citation: '《demo》 00:00:02', range: { timecode: '00:00:02' }, transcript: [{ start_ms: 2000, text: '表格', source: 'caption' }], ocr: [], images: ['C:/x/derived/v/frames/a.jpg'] }) }],
+    content: [{ type: 'text', text: JSON.stringify({ title: 'demo', citation: '《demo》 00:00:02', range: { timecode: '00:00:02' }, transcript: [{ start_ms: 2000, text: '表格', source: 'cloud_asr' }], ocr: [], images: ['C:/x/derived/v/frames/a.jpg'] }) }],
     isError: false,
   },
 })
 if (!evidence || evidence.type.name !== 'EvidenceCard') throw new Error('evidence card did not render')
 const evidenceText = deep(evidence.type(evidence.props))
+if (!evidenceText.includes('云端语音') || evidenceText.includes('cloud_asr')) throw new Error('evidence must label cloud speech in Chinese')
 if (!evidenceText.includes('复制引用')) throw new Error('evidence card missing citation action')
 if (!evidenceText.includes('/api/video2agent/frame?path=')) throw new Error('evidence card should show frame thumbnails')
 
@@ -495,12 +496,90 @@ if (!deep(bundleSettings.component({ view: 'page' })).includes('单次处理上�
   if (!settingsText.includes('抖音登录')) throw new Error('settings page missing the Douyin login block')
   if (!(settingsText.match(/data-vp-douyin/g) || []).length) throw new Error('Douyin login block markup missing')
   if (!settingsText.includes('抖音搜索')) throw new Error('Douyin search toggle missing')
+  for (const label of ['无字幕视频优先方式', '语音识别优先（画面字幕兜底）', '画面字幕优先（语音识别兜底）',
+    '未配置语音识别时自动尝试画面字幕。']) {
+    if (!settingsText.includes(label)) throw new Error('Uncaptioned video priority setting missing: ' + label)
+  }
   if (!(settingsText.match(/data-vp-douyin-search/g) || []).length) throw new Error('Douyin search toggle markup missing')
   if (!settingsText.includes('除用户指定平台外，默认不使用抖音搜索。抖音平台搜索风控严格，触发风控需用户手动完成。')) {
     throw new Error('Douyin search help text does not match the setting copy')
   }
   if (!settingsText.includes('单次处理上限')) throw new Error('process limit setting missing')
   if (!(settingsText.match(/data-vp-process-limit/g) || []).length) throw new Error('process limit input missing')
+
+  // Interactive persistence guard: changing hardsubPriority, searchPlatform, and
+  // douyinSearch must actually POST those keys to /api/video2agent/settings
+  // instead of being silently dropped by persistUi's field whitelist.
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findNode(item, pred)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (pred(node)) return node
+    return findNode(node.children, pred)
+  }
+  const originalSettingsFetch = context.fetch
+  const postedSettings = []
+  context.fetch = async (url, init) => {
+    if (String(url).endsWith('/api/video2agent/settings')) {
+      if (init && init.method === 'POST') {
+        const parsed = JSON.parse(init.body || '{}')
+        postedSettings.push(parsed)
+        return { ok: true, status: 200, json: async () => ({ enabled: true, hardsubPriority: 'asr', douyinSearch: false, ...parsed }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ enabled: true, hardsubPriority: 'asr', douyinSearch: false }) }
+    }
+    return originalSettingsFetch(url, init)
+  }
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const tree = settingsEntry.component({})
+    const retryBtn = findNode(tree, (n) => n.type === 'button' && n.props && 'data-vp-settings-retry' in n.props)
+    if (!retryBtn || typeof retryBtn.props.onClick !== 'function') {
+      throw new Error('settings retry button missing after initial failed hydrate')
+    }
+    retryBtn.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const prioritySelect = findNode(tree, (n) => n.type === 'select' && n.props && n.props['aria-describedby'] === 'vp-hardsub-priority-hint')
+    if (!prioritySelect || typeof prioritySelect.props.onChange !== 'function') {
+      throw new Error('hardsubPriority select handler missing')
+    }
+    const searchSelect = findNode(tree, (n) => n.type === 'select' && n.props && n.props.style && n.props.style.maxWidth === '210px')
+    if (!searchSelect || typeof searchSelect.props.onChange !== 'function') {
+      throw new Error('searchPlatform select handler missing')
+    }
+    const douyinRow = findNode(tree, (n) => n.props && 'data-vp-douyin-search' in n.props)
+    const douyinCheckbox = findNode(douyinRow, (n) => n.type === 'input' && n.props && n.props.type === 'checkbox')
+    if (!douyinCheckbox || typeof douyinCheckbox.props.onChange !== 'function') {
+      throw new Error('douyinSearch checkbox handler missing')
+    }
+    const beforeTimers = pendingTimers.length
+    prioritySelect.props.onChange({ target: { value: 'ocr' } })
+    searchSelect.props.onChange({ target: { value: 'auto' } })
+    douyinCheckbox.props.onChange({ target: { checked: true } })
+    const timer = pendingTimers[pendingTimers.length - 1]
+    if (pendingTimers.length <= beforeTimers || typeof timer !== 'function') {
+      throw new Error('settings update did not schedule a debounced save')
+    }
+    timer()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const mergedPost = Object.assign({}, ...postedSettings)
+    if (mergedPost.hardsubPriority !== 'ocr') {
+      throw new Error('hardsubPriority was dropped before POST: ' + JSON.stringify(postedSettings))
+    }
+    if (mergedPost.searchPlatform !== 'auto') {
+      throw new Error('searchPlatform was dropped before POST: ' + JSON.stringify(postedSettings))
+    }
+    if (mergedPost.douyinSearch !== true) {
+      throw new Error('douyinSearch was dropped before POST: ' + JSON.stringify(postedSettings))
+    }
+  } finally {
+    context.fetch = originalSettingsFetch
+  }
 }
 
 // --- Stale live card watchdog -------------------------------------------------
@@ -1311,6 +1390,7 @@ for (const [label, source, pattern] of [
   ['watchdog parallel', clientSource, /Promise\.all\(watchdogEntries\(\)\.map/],
   ['single surface', clientSource, /if \(queueJobs\.length && !foldedForeignJob\) return null/],
   ['queue clear latch', clientSource, /queueClearedKey/],
+  ['hardsub stage label', clientSource, /message === '正在读取画面字幕'/],
   ['cover source backfill', clientSource, /\(\/\^https\?:\/i\.test\(String\(job\.source/],
   ['evidence attach budget', indexSource, /attachedImagePaths\.length/],
   ['dense count alias', indexSource, /Number\(args\.count\) > 1/],

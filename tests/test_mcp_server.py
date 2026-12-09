@@ -238,13 +238,13 @@ class McpProtocolUnitTests(unittest.TestCase):
                 patch.object(server, "_poll_job_with_progress", return_value={"ok": True}) as poll,
             ):
                 for source, profile, media, expected in (
-                    (url, "auto", None, "lazy"),
-                    (url, "auto", "auto", "lazy"),
+                    (url, "auto", None, "auto"),
+                    (url, "auto", "auto", "auto"),
                     (url, "auto", "lazy", "lazy"),
                     (url, "auto", "full", "full"),
                     (url, "standard", "auto", "full"),
                     (url, "deep", "lazy", "full"),
-                    ("local.mp4", "auto", "auto", "full"),
+                    ("local.mp4", "auto", "auto", "auto"),
                 ):
                     with self.subTest(source=source, profile=profile, media=media):
                         args = {"source": source, "profile": profile}
@@ -564,11 +564,15 @@ class McpProtocolUnitTests(unittest.TestCase):
             }, False, None),
             ("Bilibili signed out", {
                 "source": {"platform": "bilibili"}, "counts": {"segments": 0}, "warnings": no_transcript,
-            }, False, "accounts"),
+                "media_state": "deferred", "capabilities": {"visual_on_demand": True},
+            }, False, "cloud"),
             ("Bilibili signed in", {"platform": "bilibili", "warnings": no_transcript}, True, "cloud"),
             ("Douyin", {"platform": "douyin", "warnings": no_transcript}, False, "cloud"),
             ("local", {"platform": "local", "warnings": no_transcript}, False, "cloud"),
-            ("zero transcript segments", {"counts": {"transcript_segments": 0}}, False, "cloud"),
+            ("subtitle language unavailable", {
+                "warnings": [{"code": "HARDSUB_LANGUAGE_SETUP"}], "counts": {"segments": 0},
+            }, False, "cloud"),
+            ("zero transcript segments without a setup warning", {"counts": {"transcript_segments": 0}}, False, None),
             ("silent", {
                 "warnings": no_transcript, "metrics": {"asr": {"no_speech": True}},
                 "counts": {"transcript_segments": 0},
@@ -614,8 +618,11 @@ class McpProtocolUnitTests(unittest.TestCase):
                         self.assertIn("~229 MB", hint)
                         self.assertIn("section='cloud'", hint)
                         self.assertIn("Never install local speech recognition", hint)
-                        if section == "accounts":
-                            self.assertIn("official Bilibili subtitles", hint)
+                        if name == "subtitle language unavailable":
+                            self.assertIn("adding the subtitle language in system settings", hint)
+                        if overview.get("media_state") == "deferred":
+                            self.assertIn("video_frames", data["next_step"])
+                            self.assertIn("community=true", data["next_step"])
                     if overview.get("transcript_preview"):
                         self.assertIn("overview.transcript_preview", data.get("next_step", ""))
 
@@ -645,6 +652,20 @@ class McpProtocolUnitTests(unittest.TestCase):
             with self.subTest(code=code):
                 result = _tool_error(Video2AgentError(code, "Failed"))
                 self.assertNotIn("setup_hint", json.loads(result["content"][0]["text"]))
+
+    def test_failed_speech_errors_offer_cloud_check_or_local_setup(self) -> None:
+        for code in ("E_CLOUD_ASR", "E_ASR_FAILED"):
+            with self.subTest(code=code):
+                result = _tool_error(Video2AgentError(code, "Original failure details"))
+                self.assertTrue(result["isError"])
+                payload = json.loads(result["content"][0]["text"])
+                self.assertEqual(payload["error"]["code"], code)
+                self.assertEqual(payload["error"]["message"], "Original failure details")
+                hint = self.assert_setup_hint(payload, "cloud")
+                self.assertIn("failure in plain language", hint)
+                self.assertIn("check cloud speech recognition settings", hint)
+                self.assertIn("SenseVoice, ~229 MB", hint)
+                self.assertIn("video_settings(action='setup_local_asr', model='sensevoice')", hint)
 
     def test_video_account_status_offers_settings_only_when_signed_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

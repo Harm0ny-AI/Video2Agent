@@ -91,32 +91,29 @@ class CaptionReadinessTest(unittest.TestCase):
 
 class AnalyzeFailureStatusTest(unittest.TestCase):
     def test_failed_analyze_marks_video_failed(self):
-        home = tempfile.mkdtemp(prefix="vp-analyze-fail-")
+        promo = Path(__file__).resolve().parents[1] / ".promo"
+        promo.mkdir(parents=True, exist_ok=True)
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="vp-analyze-fail-", dir=promo))
         cfg = Config(Path(home))
-        from video2agent import cli as cli_module
+        source = cfg.home / "video.mp4"
+        source.write_bytes(b"fixture")
 
         with Database(cfg.db_path) as db:
-            job_id = db.create_job("ingest", "local:x", video_id="vid_t1", options={})
-            db.update_job(job_id, state="running", stage="transcribing", progress=0.1, message="running")
-            db.upsert_video({
-                "id": "vid_t1", "source_kind": "local", "source_uri": "local:x",
-                "source_path": "x", "sha256": None, "title": "t", "duration_ms": 1000,
-                "width": None, "height": None, "fps": None, "language": None,
-                "platform": "local", "status": "analyzing", "analysis_version": "1",
-                "meta_json": "{}", "warnings_json": "[]",
-                "created_at": "2026-11-14T00:00:00+00:00", "updated_at": "2026-11-14T00:00:00+00:00",
-            })
+            job_id = db.create_job("ingest", str(source))
 
-        def boom(*args, **kwargs):
-            raise Video2AgentError("E_ASR_NOT_CONFIGURED", "no model", "install one")
-
-        with patch.object(cli_module, "analyze", boom):
+        with (
+            patch("video2agent.sources.probe", return_value={"duration_ms": 1000, "has_audio": True}),
+            patch.object(pipeline.cloud, "asr_ready", return_value=False),
+            patch.object(pipeline, "_local_asr_route", return_value=(False, None)),
+            patch.object(pipeline, "_hardsub_eligible", return_value=False),
+        ):
             with self.assertRaises(Video2AgentError):
-                cli_module._run_job(job_id, cfg)
+                cli._run_job(job_id, cfg)
 
         with Database(cfg.db_path) as db:
-            video = db.get_video("vid_t1")
-        self.assertEqual(video.get("status"), "failed")
+            job = db.get_job(job_id)
+            self.assertEqual(job["state"], "failed")
+            self.assertEqual(db.get_video(job["video_id"])["status"], "failed")
 
     def test_waiting_reconciles_a_worker_that_has_already_exited(self):
         cfg = Config(Path(tempfile.mkdtemp(prefix="vp-analyze-wait-")))
@@ -169,7 +166,9 @@ class AnalyzeFailureStatusTest(unittest.TestCase):
         build_visual = pipeline.visual_segments
 
         def cancel_before_publish(*args, **kwargs):
-            cli._cancel_marker(cfg, canceled).touch()
+            marker = cfg.home / "jobs" / f"{canceled}.cancel"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
             return build_visual(*args, **kwargs)
 
         with patch.object(pipeline, "visual_segments", side_effect=cancel_before_publish):

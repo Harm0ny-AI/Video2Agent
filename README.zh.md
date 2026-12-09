@@ -18,7 +18,7 @@
 <h1 align="center">让任意 AI Agent 拥有视频检索与原帧核对能力。</h1>
 
 <p align="center">
-  <b>本地优先的视频检索与取证引擎</b>，支持 <b>B 站、抖音、YouTube 与本地视频/录屏</b>。既可通过标准 <b>MCP 服务</b>接入 Claude Code、Cursor、Codex、VS Code、Windsurf、Cline、Cherry Studio、Antigravity 及任意 MCP 客户端，也提供原生 <b>DSH 插件</b>与 <b>CLI</b>。看长视频、盘活吃灰收藏夹、1–10 条教程横向对比、排查本地录屏，先秒读字幕与文字索引，按需拉回原片帧核对（省 <b>~99% tokens</b>，核心仅 <b>~24 MB</b>，免显卡与 Docker）。
+  <b>本地优先的视频检索与取证引擎</b>，支持 <b>B 站、抖音、YouTube 与本地视频/录屏</b>。既可通过标准 <b>MCP 服务</b>接入 Claude Code、Cursor、Codex、VS Code、Windsurf、Cline、Cherry Studio、Antigravity 及任意 MCP 客户端，也提供原生 <b>DSH 插件</b>与 <b>CLI</b>。看长视频、盘活吃灰收藏夹、1–10 条教程横向对比、排查本地录屏，先秒读字幕与文字索引，按需拉回原片帧核对（省 <b>~99% tokens</b>，免显卡与 Docker）。
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@
 
 <h2 id="快速上手">快速上手：MCP 服务（30 秒 · 提供 <code>uvx</code> 与 <code>pip</code> 双路径）</h2>
 
-核心包仅 **~24 MB**（Python 3.11+，不绑显卡或 Docker），首次需要处理音视频时自动准备 FFmpeg。所有客户端共享 `~/.video2agent` 本地视频库。
+支持纯 CPU 运行（需要 Python 3.11+，无需显卡或 Docker），首次需要处理音视频时自动准备 FFmpeg。所有客户端共享 `~/.video2agent` 本地视频库。
 
 **一键接入：**
 [在 Cursor 中安装](https://cursor.com/install-mcp?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ%3D%3D)（[直链](cursor://anysphere.cursor-deeplink/mcp/install?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ==)） · [在 VS Code 中安装](https://insiders.vscode.dev/redirect/mcp/install?name=video2agent&config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22video2agent%22%2C%22mcp%22%5D%7D)
@@ -116,8 +116,8 @@ video2agent ui
 在已接入的 MCP 客户端里，也可以用 `open-settings` 提示词或直接说 **「打开 Video2Agent 设置页」**。API Key 保存在系统凭据库，绝不进入对话日志。
 
 #### 3. 开箱即用画面识字、高速本地语音、云端服务与平台登录（全部可选）
-- **优先读字幕：** 视频有可用字幕时立即读取，等到需要画面证据时才按需下载原片。
-- **本机画面识字：** Windows 与 macOS 开箱即用系统内置识字，零额外下载；需要更高精度时可按需开启本地高精度识字（`pip install "video2agent[ocr]"`）或云端识字。
+- **优先读字幕与画面硬字幕直读：** 视频有可用字幕时立即读取，等到需要画面证据时才按需下载原片；遇到无软字幕视频时，可直接读取烧录在画面中的硬字幕（支持繁中/日/韩/欧/俄按需语种包），并可在设置页自由切换「**画面字幕优先**」或「**语音识别优先**」，双方自动兜底。
+- **本机画面识字：** Windows、Linux 与 macOS 均开箱内置轻量画面识字；需要更高精度时可按需开启额外本地或云端识字。
 - **高速本地语音：** 通过 `video2agent models setup` 或设置页一步安装，提供 4 档清晰选型——**SenseVoice（~230 MB，极速默认）**、**Parakeet v3（~640 MB，英文/欧洲多语）**、**Whisper Turbo（~1.0 GB，通用多语高精度）** 与 **FireRedASR（~1.7 GB，中文旗舰）**。
 - **云端可选：** 支持任意兼容 OpenAI 接口的语音/识字服务（内置 SiliconFlow 预设），只在填好 Key 并勾选开关后按需使用。
 - **平台登录可选：** YouTube 和本地视频无需登录；B 站扫码登录解锁官方 CC/AI 字幕与只读收藏夹/历史；抖音登录（`pip install "video2agent[browser]"`）持久保持登录状态，读取自己的作品、收藏与喜欢列表。
@@ -138,7 +138,7 @@ video2agent ui
 | **原片画面核对** | 看不到图表/PPT | 无跨视频全文检索 | **先搜文字与时间码，按需取精确原帧 + 同帧文字** |
 | **Token 成本** | 仅文字 | 按次看图消耗极高 | **本地优先入库，省 ~99% tokens** |
 | **诚实与可靠性** | 容易编造画面细节 | 长片常静默空结果 | **失败明确提示，未读画面如实标未知，时间码对齐原帧** |
-| **部署门槛** | 云端受限 | 常需 Docker / 显卡 | **~24 MB 轻核，纯 CPU 可跑，全端共享本地库** |
+| **部署门槛** | 云端受限 | 常需 Docker / 显卡 | **纯 CPU 运行，全端共享本地库** |
 
 ---
 

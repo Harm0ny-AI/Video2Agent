@@ -19,7 +19,16 @@ from .links import normalize_video_ref
 from .media import contact_sheet, download_cover, probe
 from .net import assert_public_url
 from .text import language_hint, normalize_text, parse_subtitle_file
-from .util import Video2AgentError, ensure_dir, iter_json_lines, run, sha256_file, stable_id, which
+from .util import (
+    Video2AgentError,
+    ensure_dir,
+    format_duration,
+    iter_json_lines,
+    run,
+    sha256_file,
+    stable_id,
+    which,
+)
 
 _BV = re.compile(r"(BV[0-9A-Za-z]{6,})")
 _NATIVE_FORMAT = "best/bestvideo/bestaudio"
@@ -65,8 +74,29 @@ def _bilibili_cookies(cfg: Config) -> Path | None:
         return path if path.exists() else None
 
 
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"youtu.be", "youtube.com", "youtube-nocookie.com"} or host.endswith(
+        (".youtube.com", ".youtube-nocookie.com")
+    )
+
+
+def _youtube_js_runtime_args(url: str) -> list[str]:
+    """Enable Node.js for YouTube JS challenges when Deno is absent.
+
+    yt-dlp enables Deno by default; passing ``--js-runtimes node`` appends
+    Node without displacing Deno or any user-configured runtime.
+    """
+    if not _is_youtube_url(url):
+        return []
+    if which("deno") or not which("node"):
+        return []
+    return ["--js-runtimes", "node"]
+
+
 def _common_args(cfg: Config, url: str = "") -> list[str]:
     args = ["--no-warnings", "--no-playlist", "--no-progress"]
+    args += _youtube_js_runtime_args(url)
     cookies = cfg.get("cookies_file")
     lowered = url.lower()
     if "bilibili.com" in lowered or "b23.tv" in lowered:
@@ -434,11 +464,27 @@ def _douyin_source(ref: dict[str, Any], cfg: Config, *, cache_slot: str | None =
 
 def source_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     # Persist identity and display fields only. Formats and subtitle URLs expire.
-    return {k: meta[k] for k in (
+    fields = {k: meta[k] for k in (
         "id", "title", "uploader", "uploader_id", "channel", "channel_id",
         "duration", "thumbnail", "webpage_url", "description", "tags",
         "upload_date", "view_count", "is_upower_exclusive", "availability", "cid",
     ) if meta.get(k) is not None}
+    from .community import extract_chapters
+
+    chapters = extract_chapters(meta)
+    if chapters:
+        fields["chapters"] = [
+            {
+                "start_ms": chapter["start_ms"],
+                "end_ms": chapter["end_ms"],
+                "timecode": chapter["start"],
+                "title": chapter["title"],
+                "title_source": "source",
+                "fallback_timecode": format_duration(chapter["start_ms"]),
+            }
+            for chapter in chapters
+        ]
+    return fields
 
 
 def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None,
@@ -452,6 +498,17 @@ def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None,
         info = probe(p, home=cfg.home)
         digest = sha256_file(p)
         vid = stable_id("vid", str(p.resolve()), digest)
+        tags = {key.lower(): value for key, value in (info.get("tags") or {}).items()}
+        meta = source_metadata({
+            "uploader": tags.get("artist") or tags.get("author"),
+            "description": tags.get("description") or tags.get("comment"),
+            "duration": (info.get("duration_ms") or 0) / 1000,
+            "chapters": [
+                {**chapter, "title": (chapter.get("tags") or {}).get("title")}
+                for chapter in info.get("chapters") or []
+            ],
+        })
+        sidecar = find_sidecar_for(p)
         return {
             "id": vid,
             "kind": "local",
@@ -462,8 +519,8 @@ def resolve_source(source: str, cfg: Config, *, cache_slot: str | None = None,
             "title": info.get("title") or p.stem,
             "language": language_hint(info.get("title") or ""),
             "probe": info,
-            "meta": {"source": "local"},
-            "subtitles": [str(find_sidecar_for(p))] if find_sidecar_for(p) else [],
+            "meta": {"source": "local", **meta},
+            "subtitles": [str(sidecar)] if sidecar else [],
         }
     ref = normalize_video_ref(text, timeout=8.0, allow_private=bool(cfg.get("allow_private_urls")))
     if ref:

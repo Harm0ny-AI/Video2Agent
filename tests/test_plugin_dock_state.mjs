@@ -285,6 +285,41 @@ async function runBatch(sessionId, jobId, terminalState) {
   return inst
 }
 
+if (process.argv[2]) {
+  const actual = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+  const session = { id: 'subprocess-replay', running: true }
+  const id = actual[0].id
+  debug.__video2agentSetQueue(session.id, {
+    createdAt: Date.now(), collapsed: false, evidence: null,
+    jobs: [{ job_id: id, title: '语音识别测试', state: 'queued', origin: 'shortlist' }],
+  })
+  let index = 0
+  fetchImpl = async (url) => ({
+    ok: true, status: 200,
+    json: async () => url.includes('id=' + id) ? { ok: true, job: actual[index] } : { ok: true, enabled: true },
+  })
+  const settings = mount(settingsPage, {})
+  await flush()
+  unmount(settings)
+  const view = mount(table, { session })
+  await flush()
+  const labels = ['提取音频', '云端语音识别', '云端语音识别 · 1/5', '已完成']
+  for (const [position, label] of labels.entries()) {
+    index = position
+    if (position) await advance(2600)
+    expect(textOf(view.tree).includes(label), 'real job phase missing: ' + label + ' in ' + textOf(view.tree))
+  }
+  const clear = findByAttr(view.tree, 'data-vp-queue-clear')
+  expect(clear, 'finished fixture has no clear action')
+  clear.props.onClick()
+  await flush()
+  index = 1
+  await advance(2500)
+  expect(textOf(view.tree) === '', 'stale fixture revived the finished dock')
+  unmount(view)
+  console.log('real job sidecar replay ok')
+}
+
 // A slow first /job read must not be joined by the 2.5s interval. Both reads
 // spawn their own Python probe, and the older answer can land after the newer
 // one. The initial read used to bypass the interval's ticking guard.
@@ -1129,6 +1164,15 @@ expect(narrowMedia.includes('[data-vp-queue-ring-wrap],[data-vp-queue-ring]{widt
     expect(copy.includes(label), 'text reading availability should show ' + label)
     expect(!/RapidOCR|PP-OCRv6/.test(copy), 'OCR copy should hide implementation names')
     unmount(ocrPage)
+  }
+  {
+    ocr = { available: true, zero_install: true, engine: 'Built-in OCR', engine_package: 'lite_ocr', model: 'PP-OCRv4' }
+    const litePage = mount(settingsPage, {})
+    await flush()
+    const copy = textOf(litePage.tree)
+    expect(copy.includes('PP-OCRv4（内置）'), 'built-in lite OCR should show PP-OCRv4（内置）')
+    expect(!/lite_ocr|RapidOCR/.test(copy), 'built-in lite OCR copy should hide internal engine names')
+    unmount(litePage)
   }
 }
 

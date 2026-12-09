@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -93,15 +94,35 @@ def _tool_ok(payload: Any, images: list[dict[str, Any]] | None = None) -> dict[s
 
 _CLOUD_SETTINGS = "open Settings (video_settings(action='open_ui', section='cloud'))"
 _ACCOUNT_SETTINGS = "open Settings (video_settings(action='open_ui', section='accounts'))"
-_SPEECH_SETUP = (
-    "Answer first using the information already available. End your reply with one brief question offering two choices. "
-    "Local fast speech recognition uses SenseVoice by default (~229 MB), needs no API key, and runs privately on-device. "
-    "If the user chooses it, call video_settings(action='setup_local_asr', model='sensevoice') directly to install and "
-    "download it, or pass the model they explicitly choose. Cloud speech recognition needs no local model download. "
-    f"If the user chooses it, {_CLOUD_SETTINGS}. "
+_LOCAL_SPEECH_SETUP = "video_settings(action='setup_local_asr', model='sensevoice')"
+_SPEECH_SETUP_CONSENT = (
     "Never install local speech recognition or open Settings without asking first and receiving the user's agreement."
 )
+_SPEECH_SETUP = (
+    "Answer first using the video details and evidence already available. If missing speech limits the answer, "
+    "end with one brief question offering two choices. "
+    "Local fast speech recognition uses SenseVoice by default (~229 MB), needs no API key, and runs privately on-device. "
+    f"If the user chooses it, call {_LOCAL_SPEECH_SETUP} directly to install and "
+    "download it, or pass the model they explicitly choose. Cloud speech recognition needs no local model download. "
+    f"If the user chooses it, {_CLOUD_SETTINGS}. "
+    f"{_SPEECH_SETUP_CONSENT}"
+)
+_SPEECH_FAILED_SETUP = (
+    "Answer first using the available video details and evidence. Describe the speech recognition failure in plain language. "
+    "End with one brief question offering to check cloud speech recognition settings or switch to private on-device "
+    "speech recognition (SenseVoice, ~229 MB, no API key). "
+    f"If the user agrees to check cloud settings, {_CLOUD_SETTINGS}. "
+    f"If the user agrees to switch, call {_LOCAL_SPEECH_SETUP} directly. {_SPEECH_SETUP_CONSENT}"
+)
 _OCR_SETUP = f"{_CLOUD_SETTINGS} to enable cloud or local OCR for searchable on-screen text"
+_HARDSUB_LANGUAGE_SETUP = (
+    "Answer first using the video details and frames already available. If the subtitles would help answer the question, "
+    "end with one brief question offering help adding the subtitle language in system settings or setting up speech recognition. "
+    "For speech recognition, offer private on-device recognition (SenseVoice, ~229 MB, no API key) or cloud recognition "
+    "(no local model download). "
+    f"If the user chooses local setup, call {_LOCAL_SPEECH_SETUP} directly. "
+    f"If the user chooses cloud setup, {_CLOUD_SETTINGS}. {_SPEECH_SETUP_CONSENT}"
+)
 _BILIBILI_SETUP = (
     f"{_ACCOUNT_SETTINGS} to sign in to Bilibili for account information, favorites, history, and official CC/AI subtitles"
 )
@@ -122,6 +143,8 @@ def _setup_follow_up(offer: str, *, evidence: str = "the information already ava
 def _setup_hint_for_error_code(code: str) -> str | None:
     if code in {"E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "E_MODEL_MISSING"}:
         return _SPEECH_SETUP
+    if code in {"E_CLOUD_ASR", "E_ASR_FAILED"}:
+        return _SPEECH_FAILED_SETUP
     if code in {"E_OCR_UNAVAILABLE", "E_OCR_MODEL"}:
         return _setup_follow_up(_OCR_SETUP)
     if code in {
@@ -142,14 +165,14 @@ def _warning_codes(payload: dict[str, Any]) -> set[str]:
     return {str(w.get("code", "")) for w in (payload.get("warnings") or []) if isinstance(w, dict)}
 
 
-def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None:
-    if not isinstance(ov, dict) or ov.get("media_state") == "deferred":
+def _setup_hint_for_ingest(ov: dict[str, Any] | None) -> str | None:
+    if not isinstance(ov, dict):
         return None
     codes = _warning_codes(ov)
     metrics = ov.get("metrics")
-    asr_info = metrics.get("asr") if isinstance(metrics, dict) else None
-    if codes & {"NO_SPEECH", "NO_AUDIO"} or (isinstance(asr_info, dict) and asr_info.get("no_speech") is True):
+    if isinstance(metrics, dict) and metrics.get("transcript_source") == "hardsub_ocr":
         return None
+    asr_info = metrics.get("asr") if isinstance(metrics, dict) else None
 
     counts = ov.get("counts")
     # Pipeline overviews report the transcript count as "segments".
@@ -160,25 +183,17 @@ def _setup_hint_for_ingest(cfg: Config, ov: dict[str, Any] | None) -> str | None
         return None
     if transcript_ready is not False and isinstance(segments, int) and segments > 0:
         return None
-    missing_speech = codes & {"NO_TRANSCRIPT", "E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "ASR_FAILED", "ASR_SKIPPED"}
-    if not missing_speech and segments != 0:
+    if "HARDSUB_LANGUAGE_SETUP" in codes:
+        return _HARDSUB_LANGUAGE_SETUP
+    if codes & {"NO_SPEECH", "NO_AUDIO"} or (isinstance(asr_info, dict) and asr_info.get("no_speech") is True):
+        return None
+    missing_speech = codes & {
+        "NO_TRANSCRIPT", "E_ASR_MISSING", "E_ASR_NOT_CONFIGURED", "E_MODEL_MISSING", "ASR_FAILED", "ASR_SKIPPED",
+    }
+    if not missing_speech:
         return None
 
-    offer = _SPEECH_SETUP
-    source = ov.get("source")
-    platform = ov.get("platform") or (source.get("platform") if isinstance(source, dict) else None)
-    if platform == "bilibili":
-        from . import bili_auth
-
-        try:
-            if not bili_auth.login_status(cfg).get("logged_in"):
-                offer += (
-                    f" If the user asks about official Bilibili subtitles, offer to {_ACCOUNT_SETTINGS} "
-                    "to sign in, with the same consent requirement."
-                )
-        except Exception:
-            pass
-    return offer
+    return _SPEECH_SETUP
 
 
 def _maybe_attach_ocr_setup_hint(cfg: Config, payload: dict[str, Any]) -> None:
@@ -434,7 +449,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "REQUIRED first step to analyze, transcribe, summarize, or index any video URL (YouTube, youtu.be, Bilibili/B站 BV/av, Douyin/抖音) "
                 "or local video file (.mp4/.mkv/.mov/screen recording), or poll an existing job_id. Prefer this over generic web fetch/curl for videos. "
-                "Waits up to wait_seconds (max 90s); long videos return state='running' with job_id to poll again."
+                "Waits up to wait_seconds (max 90s); pending videos return a job_id to check again."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1015,7 +1030,7 @@ class McpServer:
                         "3. **Search**: `video_search(query, queries=[...])` across transcripts and OCR.\n"
                         "4. **Discover**: `video_discover(query, platform='youtube'|'bilibili'|'douyin'|'all')`.\n"
                         "5. **Visual proof**: `video_evidence(video_id, at=...)` or `video_frames(..., sheet=True)`.\n"
-                        "6. Open Settings with the `open-settings` prompt or `video_settings(action='open_ui')` to connect cloud recognition, enable local models, or sign in. You can also run `video2agent ui`.\n"
+                        "6. If missing speech limits the answer, use the video details and frames first. Use the `open-settings` prompt only after the user agrees.\n"
                     ),
                 }],
             }
@@ -1115,7 +1130,7 @@ class McpServer:
 
         cli._require_deps()
         deadline = time.monotonic() + max(0, wait_seconds)
-        last_marker: tuple[Any, Any, Any] | None = None
+        last_marker: tuple[Any, ...] | None = None
         while True:
             with cli.Database(cfg.db_path) as db:
                 job = db.reconcile_job(job_id)
@@ -1123,7 +1138,7 @@ class McpServer:
                 raise Video2AgentError("E_JOB", f"Job not found: {job_id}", "Run video_library(action='jobs') to list recent jobs.")
             state = str(job.get("state") or "")
             if progress_token is not None:
-                marker = (state, job.get("stage"), job.get("progress"))
+                marker = (state, job.get("stage"), job.get("progress"), job.get("message"))
                 if marker != last_marker:
                     last_marker = marker
                     self._emit_notification("notifications/progress", {
@@ -1143,7 +1158,7 @@ class McpServer:
                     "overview": ov,
                     "media_state": ov.get("media_state") if ov else None,
                 }
-                if out["media_state"] == "deferred":
+                if out["media_state"] == "deferred" and ov and ov.get("capabilities", {}).get("transcript"):
                     out["next_step"] = (
                         "字幕已就绪；如需查看画面，直接调用 video_digest、video_evidence、"
                         "video_frames 或 video_perceive，会在需要时自动获取原片。"
@@ -1152,7 +1167,13 @@ class McpServer:
                     out["next_step"] = (
                         "Full transcript is already in overview.transcript_preview; answer directly unless you need visual frame inspection."
                     )
-                hint = _setup_hint_for_ingest(cfg, ov)
+                hint = _setup_hint_for_ingest(ov)
+                if hint and ov and ov.get("capabilities", {}).get("visual_on_demand"):
+                    out["next_step"] = (
+                        "Use the available title, description and chapters. If the question needs visuals, "
+                        "call video_frames or video_digest. For audience reactions, preview the link with "
+                        "video_discover and community=true."
+                    )
                 if hint is not None:
                     out["setup_hint"] = hint
                 return _tool_ok(_redact_payload(out))
@@ -1215,8 +1236,6 @@ class McpServer:
                 raise Video2AgentError("E_ARGS", f"Invalid media: {media}")
             if profile != "auto":
                 media = "full"
-            elif media == "auto":
-                media = "lazy" if source.lower().startswith(("http://", "https://")) else "full"
             ns = type("IngestArgs", (), {
                 "source": source,
                 "profile": profile,
@@ -1875,7 +1894,7 @@ def serve(*, home: str | None = None, cookies: str | None = None) -> int:
     sys.stderr.flush()
     proto_fd = os.dup(1)
     os.dup2(2, 1)
-    proto_out = os.fdopen(proto_fd, "wb", buffering=0)
+    proto_out = os.fdopen(proto_fd, "wb")
 
     sys.stdout = sys.stderr
     for handler in logging.getLogger().handlers:
@@ -1890,24 +1909,38 @@ def serve(*, home: str | None = None, cookies: str | None = None) -> int:
     server = McpServer(home=home, cookies=cookies, out_stream=proto_out, enable_update_check=True)
 
     def refresh_on_startup() -> None:
-        with contextlib.suppress(Exception):
-            setup.refresh_installed_skills()
+        if os.environ.get("VIDEO2AGENT_NO_UPDATE_CHECK") != "1":
+            with contextlib.suppress(Exception):
+                setup.refresh_installed_skills()
         with contextlib.suppress(Exception):
             update_check.maybe_refresh_update_cache_async(server._update_home())
+
+    def respond(message: str | dict[str, Any]) -> None:
+        response = server.handle_message(message)
+        if response is not None:
+            server._emit_response(response)
 
     try:
         with contextlib.suppress(RuntimeError):
             threading.Thread(target=refresh_on_startup, name="video2agent-mcp-refresh", daemon=True).start()
-        while True:
-            line = sys.stdin.readline()
-            if not line:
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            response = server.handle_message(stripped)
-            if response is not None:
-                server._emit_response(response)
+        # An ingest poll can wait up to 90 seconds. Keep receiving requests
+        # while it waits so another video can be started and returned sooner.
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="v2a-ingest") as ingests:
+            for line in sys.stdin:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    message = json.loads(stripped)
+                except json.JSONDecodeError:
+                    respond(stripped)
+                    continue
+                params = message.get("params") if isinstance(message, dict) else None
+                if (isinstance(params, dict) and message.get("method") == "tools/call"
+                        and params.get("name") == "video_ingest"):
+                    ingests.submit(respond, message)
+                else:
+                    respond(message if isinstance(message, dict) else stripped)
     finally:
         server.close()
         try:

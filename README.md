@@ -21,7 +21,7 @@
 <h1 align="center">Give any AI agent video eyes — without burning tokens.</h1>
 
 <p align="center">
-  <b>Local-first video search and frame-verified understanding</b> for <b>YouTube</b>, <b>Bilibili</b>, <b>Douyin</b>, and <b>local videos or screen recordings</b>. Run as a standard <b>MCP server</b> for Claude Code, Cursor, Codex, VS Code, Windsurf, Cline, Cherry Studio, Antigravity, and any MCP client — or as a <b>native DSH plugin</b> and <b>CLI</b>. Inspect long talks, turn saved favorites into a searchable library, compare 1–10 videos side-by-side, and verify every visual claim with exact source frames (<b>~99% fewer tokens</b>, <b>~24 MB core</b>, no GPU or Docker).
+  <b>Local-first video search and frame-verified understanding</b> for <b>YouTube</b>, <b>Bilibili</b>, <b>Douyin</b>, and <b>local videos or screen recordings</b>. Run as a standard <b>MCP server</b> for Claude Code, Cursor, Codex, VS Code, Windsurf, Cline, Cherry Studio, Antigravity, and any MCP client — or as a <b>native DSH plugin</b> and <b>CLI</b>. Inspect long talks, turn saved favorites into a searchable library, compare 1–10 videos side-by-side, and verify every visual claim with exact source frames (<b>~99% fewer tokens</b>, no GPU or Docker).
 </p>
 
 <p align="center">
@@ -44,7 +44,7 @@
 
 <h2 id="quick-start">Quick Start: MCP Server (30 seconds · <code>uvx</code> or <code>pip</code>)</h2>
 
-Core install is **~24 MB** (Python 3.11+, no GPU, no Docker). All clients share the same local video library under `~/.video2agent`.
+The CPU-first install requires Python 3.11+ and runs without a GPU or Docker. All clients share the same local video library under `~/.video2agent`.
 
 **One-click install:**
 [Install in Cursor](https://cursor.com/install-mcp?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ%3D%3D) ([direct link](cursor://anysphere.cursor-deeplink/mcp/install?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ==)) · [Install in VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=video2agent&config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22video2agent%22%2C%22mcp%22%5D%7D)
@@ -119,8 +119,8 @@ video2agent ui
 In a connected MCP client, you can also run the `open-settings` prompt or ask **"Open Video2Agent settings."**
 
 #### 3. Built-in on-screen text, fast offline speech, cloud providers &amp; logins (all optional)
-- **Subtitles first:** When a linked video has usable captions, MCP reads them immediately and defers downloading the video until frames or visual evidence are requested.
-- **On-screen text reading:** Works out of the box on Windows and macOS using built-in system text recognition; optional high-accuracy local recognition (`pip install "video2agent[ocr]"`) or cloud recognition can be enabled anytime.
+- **Subtitles first &amp; burned-in subtitle reading:** When a linked video has usable captions, MCP reads them immediately and defers downloading the video until frames or visual evidence are requested. When a video has no caption track, Video2Agent can read subtitles burned directly into the picture (with on-demand multilingual packs) and lets you choose **On-screen subtitles first** or **Speech recognition first** in Settings with automatic fallback.
+- **On-screen text reading:** Built-in lightweight text recognition works out of the box across Windows, Linux, and macOS (with optional high-accuracy local or cloud recognition in Settings).
 - **Fast offline speech recognition:** One-step setup via `video2agent models setup` or `video2agent ui` with 4 clear tiers — **SenseVoice (~230 MB, default)**, **Parakeet v3 (~640 MB)**, **Whisper Turbo (~1.0 GB)**, and **FireRedASR (~1.7 GB)**.
 - **Cloud recognition (optional):** Connect any OpenAI-compatible speech or OCR provider in `video2agent ui` (SiliconFlow preset included). Keys stay in your OS credential store, never in chat logs.
 - **Account logins (optional):** YouTube and local files require **no login**. Optional Bilibili QR login unlocks additional subtitles and read-only favorites/history; optional Douyin login (`pip install "video2agent[browser]"`) persists across sessions and reads your profile, works, favorites, and likes.
@@ -141,7 +141,7 @@ Existing video tools usually fail in one of two ways: **caption-only summarizers
 | **Source-frame proof** | No visual context | No cross-video search | **Exact frame + same-frame OCR + `HH:MM:SS` citation** |
 | **Multi-video comparison** | Not supported | Not supported | **Compare 1–10 videos for consensus &amp; conflicts** |
 | **Honesty on failure** | Guesses or hallucinates | Often silent empty outputs | **Explicit errors; unread frames stay marked unknown** |
-| **Footprint** | Cloud SaaS | Heavy GPU / Docker stacks | **~24 MB core, CPU-first, shared local library** |
+| **Footprint** | Cloud SaaS | Heavy GPU / Docker stacks | **CPU-first install, shared local library** |
 
 ---
 

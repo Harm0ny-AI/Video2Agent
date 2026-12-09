@@ -71,6 +71,7 @@ class OptionalAsrTests(unittest.TestCase):
         with patch.object(pipeline, "resolve_source", return_value=self.resolved), \
              patch.object(pipeline, "extract_audio") as extract, \
              patch.object(local_models, "asr_runtime_available", return_value=False), \
+             patch("video2agent.fast_asr.fast_asr_runtime_available", return_value=False), \
              patch.object(cloud, "asr_ready", return_value=False):
             with self.assertRaises(Video2AgentError) as raised:
                 pipeline.analyze(self.cfg, str(self.source))

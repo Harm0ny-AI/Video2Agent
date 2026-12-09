@@ -9,12 +9,13 @@ const started = []
 const jobStates = new Map()
 let seq = 0
 let failFirst = false
+let initialState = 'running'
 const startShortlistJobs = async (selected) => {
   started.push(selected.map((c) => c.video_id))
   const failed = failFirst && selected.length ? [{ video_id: selected[0].video_id, job_id: null, state: 'failed', error_message: 'mock failure' }] : []
   failFirst = false
   return {
-    jobs: selected.filter((c) => !failed.some((f) => f.video_id === c.video_id)).map((c) => ({ video_id: c.video_id, job_id: 'job_' + (++seq), state: 'running' })),
+    jobs: selected.filter((c) => !failed.some((f) => f.video_id === c.video_id)).map((c) => ({ video_id: c.video_id, job_id: 'job_' + (++seq), state: initialState })),
     failed,
     reused: false,
   }
@@ -188,4 +189,27 @@ assert.equal(campaigns.get(missingCampaign.id).items[0].revived, true)
   assert.equal(campaigns.findActive('session-find', ['BV1finder001']), null,
     'a campaign with an unparseable timestamp must not be reused')
 }
-console.log('campaign ok: 25 videos -> 3 waves, max 10, all ready; a failed row does not block wave 2; a missing sidecar fails after 240 ticks; a late sidecar revives once; an aborted campaign never revives; an unparseable campaign is not reused')
+// A worker waiting for the same video has a job ID. It must occupy its wave
+// until it finishes, and it must never be scheduled a second time.
+{
+  initialState = 'queued'
+  const campaign = await campaigns.start(candidates.slice(0, 3), 'session-queued', 2)
+  const [first, second] = campaign.items
+  jobStates.set(first.job_id, 'queued')
+  jobStates.set(second.job_id, 'ready')
+  const before = started.length
+  await campaigns.tick(campaign.id)
+  let snap = campaigns.snapshot(campaigns.get(campaign.id))
+  assert.equal(snap.items[0].state, 'queued')
+  assert.equal(snap.items[1].state, 'ready')
+  assert.equal(snap.started, 2)
+  assert.equal(started.length, before)
+  jobStates.set(first.job_id, 'running')
+  await campaigns.tick(campaign.id)
+  snap = campaigns.snapshot(campaigns.get(campaign.id))
+  assert.equal(snap.items[0].state, 'running')
+  jobStates.set(first.job_id, 'ready')
+  await campaigns.tick(campaign.id)
+  assert.deepEqual(started.at(-1), [candidates[2].video_id])
+}
+console.log('campaign ok: waves, mixed queued and ready jobs, missing and late sidecars, aborted campaigns, invalid timestamps')

@@ -17,12 +17,22 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import math
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, wait
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from io import BytesIO
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,10 +46,11 @@ PROVIDER = "siliconflow"
 BASE_URL = "https://api.siliconflow.cn/v1"
 INVITE_URL = "https://cloud.siliconflow.cn/i/gFnkeTR4"
 INTERNATIONAL_URL = "https://www.siliconflow.com"
-DEFAULT_ASR = "XingChenAGI/XingChenASR-V3.2-Ultra"
+DEFAULT_ASR = "FunAudioLLM/SenseVoiceSmall"
+_LEGACY_DEFAULT_ASR = frozenset({"XingChenAGI/XingChenASR-V3.2-Ultra"})
 DEFAULT_OCR = "deepseek-ai/DeepSeek-OCR"
 MODEL_OPTIONS = {
-    "asr": [DEFAULT_ASR, "XingChenAGI/XingChenASR-V3.2", "whisper-1"],
+    "asr": [DEFAULT_ASR, "XingChenAGI/XingChenASR-V3.2-Ultra", "whisper-1"],
     "ocr": [DEFAULT_OCR, "gpt-4o-mini", "gpt-4o"],
 }
 PROVIDER_PRESETS = [
@@ -232,6 +243,7 @@ def _read_config(cfg: Config) -> dict[str, Any]:
         "ocr_model": DEFAULT_OCR,
         "ocr_enabled": False,
         "asr_enabled": True,
+        "generic_env_key_enabled": True,
     }
     path = _config_path(cfg)
     if path.is_file():
@@ -239,6 +251,12 @@ def _read_config(cfg: Config) -> dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 defaults.update({k: data[k] for k in defaults if k in data})
+                model = defaults["asr_model"]
+                if defaults["provider"] == PROVIDER and isinstance(model, str) and model in _LEGACY_DEFAULT_ASR:
+                    if data.get("asr_model_pinned"):
+                        defaults["asr_model_pinned"] = True
+                    else:
+                        defaults["asr_model"] = DEFAULT_ASR
             else:
                 defaults["corrupt"] = True
         except Exception:
@@ -261,6 +279,10 @@ def _write_config(cfg: Config, patch: dict[str, Any]) -> dict[str, Any]:
         )
     data.pop("corrupt", None)
     data.update({k: patch[k] for k in data if k in patch})
+    if patch.get("asr_model_pinned", data.get("asr_model_pinned")):
+        data["asr_model_pinned"] = True
+    else:
+        data.pop("asr_model_pinned", None)
     path = _config_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Atomic: an interrupted write used to leave unparseable JSON, which then
@@ -295,7 +317,7 @@ def _validate_base_url(value: Any) -> str:
     return raw
 
 
-def set_config(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
+def save_config(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
     """Save any OpenAI-compatible provider/model choice, not just SiliconFlow.
 
     The key is intentionally cleared when the provider/base URL changes: a key
@@ -304,7 +326,13 @@ def set_config(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
     old = _read_config(cfg)
     provider = _clean_text(payload.get("provider") or old["provider"], "服务商", 80)
     base_url = _validate_base_url(payload.get("base_url") or old["base_url"])
-    asr_model = _clean_text(payload.get("asr_model") or old["asr_model"], "ASR 模型")
+    requested_asr = payload.get("asr_model")
+    asr_model = _clean_text(requested_asr or old["asr_model"], "ASR 模型")
+    asr_model_pinned = False
+    if provider == PROVIDER and asr_model in _LEGACY_DEFAULT_ASR:
+        asr_model_pinned = bool(requested_asr or old.get("asr_model_pinned"))
+        if not asr_model_pinned:
+            asr_model = DEFAULT_ASR
     ocr_model = _clean_text(payload.get("ocr_model") or old["ocr_model"], "OCR 模型")
     asr_enabled = bool(payload.get("asr_enabled", old.get("asr_enabled", True)))
     # A corrupt file means we never learned which endpoint the stored key belongs
@@ -322,8 +350,11 @@ def set_config(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
             "provider": provider,
             "base_url": base_url,
             "asr_model": asr_model,
+            "asr_model_pinned": asr_model_pinned,
             "ocr_model": ocr_model,
             "asr_enabled": asr_enabled,
+            # A generic environment key has no provider binding of its own.
+            "generic_env_key_enabled": not changed_endpoint and old["generic_env_key_enabled"],
         })
     except Exception as exc:
         # The key is already gone at this point; say so instead of a bare failure
@@ -353,11 +384,14 @@ def set_config(cfg: Config, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+set_config = save_config
+
+
 def _key_last4(key: str) -> str:
     return key[-4:] if len(key) >= 4 else ""
 
 
-def load_key(cfg: Config) -> str | None:
+def load_key(cfg: Config, *, data: dict[str, Any] | None = None) -> str | None:
     backend = _secret_backend()
     stored: str | None = None
     try:
@@ -379,7 +413,24 @@ def load_key(cfg: Config) -> str | None:
         ) from exc
     if stored:
         return stored
-    return os.environ.get("VIDEO2AGENT_CLOUD_API_KEY") or os.environ.get("SILICONFLOW_API_KEY") or None
+    data = _read_config(cfg) if data is None else data
+    if data.get("corrupt"):
+        return None
+    if data.get("generic_env_key_enabled", True) is True:
+        generic_key = os.environ.get("VIDEO2AGENT_CLOUD_API_KEY")
+        if generic_key:
+            return generic_key
+    if data.get("provider") == PROVIDER:
+        base_url = data.get("base_url")
+        if isinstance(base_url, str) and "\\" not in base_url and not any(ch.isspace() for ch in base_url):
+            try:
+                url = urlparse(base_url)
+                if (url.scheme == "https" and url.username is None
+                        and url.hostname in {"api.siliconflow.cn", "api.siliconflow.com"}):
+                    return os.environ.get("SILICONFLOW_API_KEY") or None
+            except ValueError:
+                pass
+    return None
 
 
 def save_key(cfg: Config, key: str) -> dict[str, Any]:
@@ -436,9 +487,10 @@ def configured(cfg: Config) -> bool:
     try:
         # A corrupt cloud.json means we cannot know the provider; never upload
         # audio to a guessed endpoint just because a key exists.
-        if _read_config(cfg).get("corrupt"):
+        data = _read_config(cfg)
+        if data.get("corrupt"):
             return False
-        return bool(load_key(cfg))
+        return bool(load_key(cfg, data=data))
     except Video2AgentError:
         return False
 
@@ -472,13 +524,13 @@ def set_asr_enabled(cfg: Config, enabled: bool) -> dict[str, Any]:
 
 
 def status(cfg: Config) -> dict[str, Any]:
+    data = _read_config(cfg)
     try:
-        key = load_key(cfg)
+        key = load_key(cfg, data=data)
         key_error = None
     except Video2AgentError as exc:
         key = None
         key_error = exc.as_dict()
-    data = _read_config(cfg)
     preset = next((p for p in PROVIDER_PRESETS if p["id"] == data["provider"]), None)
     return {
         "ok": True,
@@ -531,10 +583,10 @@ def _headers(key: str) -> dict[str, str]:
 
 
 def test(cfg: Config) -> dict[str, Any]:
-    key = load_key(cfg)
+    data = _read_config(cfg)
+    key = load_key(cfg, data=data)
     if not key:
         raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
-    data = _read_config(cfg)
     if data.get("corrupt"):
         raise Video2AgentError(
             "E_CLOUD_CONFIG",
@@ -565,10 +617,10 @@ def _ffprobe(home: Path | None = None) -> str:
     return require_media_tool("ffprobe", home, auto_install=True)
 
 
-def _duration(path: Path, *, home: Path | None = None) -> float:
+def _duration(path: Path, *, home: Path | None = None, check_cancel: Callable[[], None] | None = None) -> float:
     out = run(
         [_ffprobe(home), "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
-        timeout=30,
+        timeout=30, check_cancel=check_cancel,
     )
     try:
         return max(0.0, float(out.stdout.strip()))
@@ -576,27 +628,38 @@ def _duration(path: Path, *, home: Path | None = None) -> float:
         return 0.0
 
 
-def _chunks(audio_path: Path, seconds: int = 1800, *, home: Path | None = None) -> list[tuple[Path, float]]:
-    total = _duration(audio_path, home=home)
-    if total <= seconds and audio_path.stat().st_size <= 45 * 1024 * 1024:
+def _chunks(
+    audio_path: Path, seconds: int = 300, *, home: Path | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> list[tuple[Path, float]]:
+    total = _duration(audio_path, home=home, check_cancel=check_cancel)
+    if total <= seconds and audio_path.stat().st_size <= 8 * 1024 * 1024:
         return [(audio_path, 0.0)]
     tmpdir = Path(tempfile.mkdtemp(prefix="vp-cloud-asr-"))
     chunks: list[tuple[Path, float]] = []
     start = 0.0
     index = 0
+    use_aac = False
     try:
         while start < total:
+            command = [_ffmpeg(home), "-y", "-loglevel", "error", "-ss", str(start), "-t", str(seconds),
+                       "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k"]
             target = tmpdir / f"chunk-{index}.mp3"
-            run(
-                [_ffmpeg(home), "-y", "-loglevel", "error", "-ss", str(start), "-t", str(seconds),
-                 "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", str(target)],
-                timeout=180,
-            )
-            if target.is_file() and target.stat().st_size > 0:
+            if not use_aac:
+                result = run([*command, str(target)], timeout=180, check_cancel=check_cancel)
+                # Some Windows builds exit successfully after writing only an
+                # MP3 header. Use AAC for those builds and installations without MP3.
+                use_aac = not (result.ok and target.is_file()
+                               and _duration(target, home=home, check_cancel=check_cancel) > 0)
+            if use_aac:
+                target = target.with_suffix(".m4a")
+                run([*command, "-c:a", "aac", str(target)], timeout=180, check=True,
+                    error_code="E_CLOUD_AUDIO", check_cancel=check_cancel)
+            if target.is_file() and (not use_aac or _duration(target, home=home, check_cancel=check_cancel) > 0):
                 chunks.append((target, start))
             start += seconds
             index += 1
-        expected = max(0, int((total + seconds - 1) // seconds))
+        expected = max(0, math.ceil(total / seconds))
         if not chunks or len(chunks) != expected:
             raise Video2AgentError(
                 "E_CLOUD_AUDIO",
@@ -609,54 +672,196 @@ def _chunks(audio_path: Path, seconds: int = 1800, *, home: Path | None = None) 
     return chunks
 
 
-def transcribe(cfg: Config, audio_path: str | Path, *, language: str | None = None) -> dict[str, Any]:
-    key = load_key(cfg)
+def _retry_after(response: requests.Response) -> float:
+    value = response.headers.get("Retry-After")
+    if not value:
+        return 0.0
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return 0.0
+
+
+def _request_with_retry(
+    send: Callable[[], requests.Response], *, stop: Event | None = None, retry_read_timeout: bool = True,
+) -> requests.Response:
+    for attempt in range(3):
+        if stop is not None and stop.is_set():
+            raise CancelledError()
+        retry_after = 0.0
+        try:
+            response = send()
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+            if (isinstance(exc, requests.exceptions.SSLError) or attempt == 2
+                    or (not retry_read_timeout and isinstance(exc, requests.ReadTimeout))):
+                raise
+        else:
+            if attempt == 2 or not (response.status_code == 429 or 500 <= response.status_code < 600):
+                return response
+            retry_after = _retry_after(response)
+            if retry_after > 30:
+                return response
+            response.close()
+        delay = max(retry_after, 0.5 * 2**attempt + random.uniform(0, 0.25))
+        if stop is None:
+            time.sleep(delay)
+        elif stop.wait(delay):
+            raise CancelledError()
+    raise AssertionError("Retry loop must return or raise on its final attempt")
+
+
+def _asr_workers(chunk_count: int) -> int:
+    try:
+        configured_workers = int(os.environ.get("VIDEO2AGENT_CLOUD_ASR_CONCURRENCY", "3"))
+    except ValueError:
+        configured_workers = 3
+    return min(chunk_count, max(1, min(6, configured_workers)))
+
+
+def _clean_sensevoice_text(text: str) -> str:
+    text = re.sub(r"<\|[^|]{1,24}\|>|[🎼👏😀😭🤧😷😪😊😡😔🤢😰😮]", "", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+
+def transcribe(
+    cfg: Config, audio_path: str | Path, *, language: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    data = _read_config(cfg)
+    key = load_key(cfg, data=data)
     if not key:
         raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
-    data = _read_config(cfg)
+    if data.get("corrupt"):
+        raise Video2AgentError("E_CLOUD_CONFIG", "无法读取云端服务设置。", "请在设置页重新保存服务商信息。")
     model = data["asr_model"]
     segments: list[dict[str, Any]] = []
     # Qwen3-ASR rejects verbose_json and returns no segment timestamps. A 120s
     # chunk keeps a citation inside two minutes instead of one 30-minute blob.
-    qwen_like = model.lower().startswith("qwen/")
-    chunk_list = _chunks(Path(audio_path), seconds=120 if qwen_like else 1800, home=cfg.home)
+    model_lower = model.lower()
+    sensevoice_like = "sensevoice" in model_lower
+    qwen_like = model_lower.startswith("qwen/") and not sensevoice_like
+    if check_cancel:
+        check_cancel()
+    chunk_seconds = 45 if sensevoice_like else 120 if qwen_like else 300
+    chunk_list = _chunks(Path(audio_path), seconds=chunk_seconds, home=cfg.home,
+                         check_cancel=check_cancel)
     detected_language: str | None = None
 
-    def post(fmt: str) -> requests.Response:
-        with chunk.open("rb") as handle:
+    stop = Event()
+
+    def transcribe_chunk(chunk: Path, audio: bytes) -> dict[str, Any]:
+        mime = {".wav": "audio/wav", ".wave": "audio/wav", ".m4a": "audio/mp4"}.get(
+            chunk.suffix.lower(), "audio/mpeg",
+        )
+
+        def post(fmt: str) -> requests.Response:
+            def send() -> requests.Response:
+                # Keep retries independent of the temporary files, which can be
+                # removed as soon as the job stops waiting for HTTP.
+                with BytesIO(audio) as handle:
+                    return requests.post(
+                        data["base_url"] + "/audio/transcriptions",
+                        headers=_headers(key),
+                        files={"file": (chunk.name, handle, mime)},
+                        data={"model": model, "response_format": fmt},
+                        timeout=(10, 120),
+                    )
+
             try:
-                return requests.post(
-                    data["base_url"] + "/audio/transcriptions",
-                    headers=_headers(key),
-                    files={"file": (chunk.name, handle, mime)},
-                    data={"model": model, "response_format": fmt},
-                    timeout=300,
-                )
+                return _request_with_retry(send, stop=stop if asynchronous else None, retry_read_timeout=False)
             except requests.RequestException as exc:
-                raise Video2AgentError("E_CLOUD_NETWORK", "云端 ASR 连接失败。", "检查网络后重试。") from exc
+                raise Video2AgentError("E_CLOUD_NETWORK", "Could not reach the speech service.",
+                                       "Check your connection and try again.") from exc
+
+        response = post("json" if qwen_like else "verbose_json")
+        if response.status_code == 400 and not qwen_like:
+            # Some providers only support chunk-level text and duration.
+            response.close()
+            response = post("json")
+        try:
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                if response.status_code == 200:
+                    raise Video2AgentError("E_CLOUD_API", "The speech service returned an unreadable result.") from exc
+                payload = {}
+            if response.status_code != 200 or not isinstance(payload, dict) or payload.get("code") not in (None, 0) or payload.get("error"):
+                raise _cloud_error(response, "Speech recognition")
+            return payload
+        finally:
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+
+    def report(done: int) -> None:
+        if check_cancel:
+            check_cancel()
+        if progress:
+            progress(done, len(chunk_list))
+
+    def submit(index: int) -> Future[dict[str, Any]]:
+        chunk = chunk_list[index][0]
+        audio = chunk.read_bytes()
+        future: Future[dict[str, Any]] = Future()
+
+        def request() -> None:
+            try:
+                future.set_result(transcribe_chunk(chunk, audio))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        # Requests cannot interrupt a blocked socket read from another thread.
+        # Let an ingest publish its terminal state and exit without joining it.
+        Thread(target=request, daemon=True, name="v2a-cloud-asr").start()
+        return future
 
     try:
-        for chunk, offset in chunk_list:
-            mime = "audio/wav" if chunk.suffix.lower() in (".wav", ".wave") else "audio/mpeg"
-            response = post("json" if qwen_like else "verbose_json")
-            if response.status_code == 400 and not qwen_like:
-                # Qwen3-ASR rejects verbose_json; `json` returns text + language +
-                # usage.duration, which is enough for one chunk-level segment.
-                response = post("json")
-            if response.status_code != 200:
-                raise _cloud_error(response, "云端转写")
-            payload = response.json()
-            if payload.get("code") not in (None, 0) or payload.get("error"):
-                raise _cloud_error(response, "云端转写")
+        workers = _asr_workers(len(chunk_list))
+        asynchronous = workers > 1 or check_cancel is not None
+        report(0)
+        payloads = [{} for _ in chunk_list]
+        if not asynchronous:
+            for index, (chunk, _) in enumerate(chunk_list):
+                payloads[index] = transcribe_chunk(chunk, chunk.read_bytes())
+                report(index + 1)
+        else:
+            next_index = iter(range(workers, len(chunk_list)))
+            pending = {submit(index): index for index in range(workers)}
+            completed = 0
+            while pending:
+                done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                if check_cancel:
+                    check_cancel()
+                for future in done:
+                    payloads[pending.pop(future)] = future.result()
+                    completed += 1
+                    report(completed)
+                for index in (next(next_index, None) for _ in done):
+                    if index is not None:
+                        pending[submit(index)] = index
+        for (chunk, offset), payload in zip(chunk_list, payloads, strict=True):
+            if check_cancel:
+                check_cancel()
             detected_language = str(payload.get("language") or "") or detected_language
             for item in payload.get("segments") or []:
-                start = float(item.get("start", 0.0)) + offset
-                end = float(item.get("end", start)) + offset
-                text = str(item.get("text") or "").strip()
+                start = float(item.get("start", 0.0))
+                end = float(item.get("end", start))
+                start_ms = round((start + offset) * 1000)
+                end_ms = round((end + offset) * 1000)
+                text = str(item.get("text") or "")
+                text = _clean_sensevoice_text(text) if sensevoice_like else text.strip()
                 if text:
-                    segments.append({"start_ms": int(start * 1000), "end_ms": int(end * 1000), "text": text})
+                    segments.append({"start_ms": start_ms, "end_ms": end_ms, "text": text, "source": "cloud_asr"})
             if not payload.get("segments"):
-                text = str(payload.get("text") or "").strip()
+                text = str(payload.get("text") or "")
+                text = _clean_sensevoice_text(text) if sensevoice_like else text.strip()
                 if text:
                     duration = float((payload.get("usage") or {}).get("duration") or payload.get("duration") or 0)
                     if not duration:
@@ -665,11 +870,13 @@ def transcribe(cfg: Config, audio_path: str | Path, *, language: str | None = No
                         except Exception:
                             duration = 0.0
                     segments.append({
-                        "start_ms": int(offset * 1000),
-                        "end_ms": int((offset + duration) * 1000) if duration else int(offset * 1000),
+                        "start_ms": round(offset * 1000),
+                        "end_ms": round((offset + duration) * 1000),
                         "text": text,
+                        "source": "cloud_asr",
                     })
     finally:
+        stop.set()
         for chunk, _offset in chunk_list:
             if chunk != Path(audio_path) and chunk.parent.name.startswith("vp-cloud-asr-"):
                 shutil.rmtree(chunk.parent, ignore_errors=True)
@@ -691,12 +898,15 @@ def _image_data(path: Path) -> str:
 
 
 def ocr(cfg: Config, image_path: str | Path, *, prompt: str = "Free OCR.") -> dict[str, Any]:
-    key = load_key(cfg)
+    data = _read_config(cfg)
+    key = load_key(cfg, data=data)
     if not key:
         raise Video2AgentError("E_CLOUD_NOT_CONFIGURED", "尚未连接云端服务。", "请打开设置页（video2agent ui）填写服务商提供的 API Key。")
-    data = _read_config(cfg)
+    if data.get("corrupt"):
+        raise Video2AgentError("E_CLOUD_CONFIG", "无法读取云端服务设置。", "请在设置页重新保存服务商信息。")
+    image = _image_data(Path(image_path))
     try:
-        response = requests.post(
+        response = _request_with_retry(lambda: requests.post(
             data["base_url"] + "/chat/completions",
             headers={**_headers(key), "Content-Type": "application/json"},
             json={
@@ -704,7 +914,7 @@ def ocr(cfg: Config, image_path: str | Path, *, prompt: str = "Free OCR.") -> di
                 "messages": [{
                     "role": "user",
                     "content": [
-                        {"type": "image_url", "image_url": {"url": _image_data(Path(image_path))}},
+                        {"type": "image_url", "image_url": {"url": image}},
                         {"type": "text", "text": str(prompt or "Free OCR.")},
                     ],
                 }],
@@ -712,7 +922,7 @@ def ocr(cfg: Config, image_path: str | Path, *, prompt: str = "Free OCR.") -> di
                 "temperature": 0,
             },
             timeout=120,
-        )
+        ))
     except requests.RequestException as exc:
         raise Video2AgentError("E_CLOUD_NETWORK", "云端 OCR 连接失败。", "检查网络后重试。") from exc
     if response.status_code != 200:

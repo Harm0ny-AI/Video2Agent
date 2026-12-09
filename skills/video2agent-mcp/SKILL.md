@@ -38,7 +38,7 @@ Even when the user does not explicitly mention "video", if a question is best an
 ## Standard Workflow
 
 1. **Discover / Preview** (optional): For keyword requests, call `video_discover(query, platform="auto")`. Pass `sort="views"` for popular videos or `sort="recent"` for newest uploads. Pass `url` for metadata, chapters, Bilibili parts/collections, or YouTube playlist entries without downloading. For a video URL, set `community=true` for pinned/top comments and Bilibili danmaku highlights, or `playlist=true` to expand the playlist attached to a YouTube watch URL. Comments and danmaku reflect audience reactions.
-2. **Ingest**: Call `video_ingest(source)`. If `media_state="deferred"`, subtitles are ready and visual tools will fetch the original when needed. Pass `media="full"` to prepare the original and visual index up front. Poll `job_id` if the video stays `running`.
+2. **Ingest**: Call `video_ingest(source)`. Check whether captions are ready in `overview.capabilities.transcript`. Visual tools can fetch the original when needed. Use the returned job ID to check a pending video while reading any others that have finished.
 3. **Read Text First**:
    - **Short-video fast path**: If `video_ingest` already returned `overview.transcript_preview_truncated == false`, the full transcript is already in `overview.transcript_preview` — answer directly without redundant `video_digest`/`video_read` calls unless you need visual frames.
    - Other speech-focused clips (<6 min): use `video_read(video_id)` or `video_digest(video_id, include_image=false)` for a text-only digest.
@@ -47,12 +47,19 @@ Even when the user does not explicitly mention "video", if a question is best an
 4. **Verify Pixels On Demand**: Only call `video_evidence` or `video_frames(..., sheet=True)` for timestamps where reading charts, UI, code, or actions matters.
 5. **Motion / UI Recordings**: Call `video_perceive` before extracting dense frames; pass `moments[].crop` straight into `video_frames(crop=...)`, use `roi` for tiny UI controls, and pass `compare_video_id` to verify before/after UI bug fixes numerically.
 
+## First answers
+
+- **Tutorial to notes**: Turn the steps into timestamped notes. Check frames for settings, gestures, or values the speaker leaves out.
+- **Multi-video comparison**: Start the relevant videos together, then use `video_read(compare_video_ids=...)` with shared criteria. Cite the video and time for each claim.
+- **Favorites or playlists**: Read the chosen favorites folder or preview the playlist. Review the entries relevant to the question before selecting videos to read.
+- **Missing speech**: Use the title, description, chapters and requested frames for an immediate partial answer. Fetch comments or danmaku with `video_discover(url=..., community=true)` when audience reactions matter. Follow the setup hint only when missing speech limits the answer.
+
 ## Hard Rules
 
 - When a tool returns `update_hint`, answer the user first and briefly mention the new version once at the end.
   Ask before calling `video_settings(action="upgrade")`. If the update is manual, show the command in the hint.
 
-- **Gentle setup follow-up.** Answer first with what is available. When missing speech recognition blocks the answer, ask one brief question offering local (private, no API key, SenseVoice ~229 MB) or cloud (no local download). If the user explicitly chooses local, call `video_settings(action="setup_local_asr", model="sensevoice")` directly or pass their chosen model. If they choose cloud, call `video_settings(action="open_ui", section="cloud")`. Skip the offer when captions are ready or there is no speech. For OCR or account hints, offer to open the relevant Settings section. Get explicit permission before installing, opening Settings, or sending a login QR code.
+- **Gentle setup follow-up.** Answer first with what is available. When missing speech recognition blocks the answer, ask one brief question offering local (private, no API key, SenseVoice ~229 MB) or cloud (no local download). If the user explicitly chooses local, call `video_settings(action="setup_local_asr", model="sensevoice")` directly or pass their chosen model. If they choose cloud, call `video_settings(action="open_ui", section="cloud")`. Skip the offer when captions or burned-in subtitles are ready, or there is no speech. For OCR or account hints, offer to open the relevant Settings section. Get explicit permission before installing, opening Settings, or sending a login QR code.
 - **Cite exact timecodes (`HH:MM:SS`)** grounded in tool outputs; never invent timestamps or unseen slide details.
 - **Be honest about unread OCR**: if OCR is pending/partial/failed or captions mismatched, say so clearly rather than claiming text does not exist.
 - **Keep API keys out of chat.** With the user's permission, open Settings for private entry or other setup.

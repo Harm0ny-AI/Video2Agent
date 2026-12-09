@@ -271,6 +271,7 @@ assert.equal(noHost.status, 403, 'a request without Host must not read settings'
 assert.deepEqual(JSON.parse(initial.body), {
   enabled: true,
   douyinSearch: false,
+  hardsubPriority: 'asr',
   cacheTtlMs: 86400000,
   cacheExpire: true,
   cacheDays: 7,
@@ -293,6 +294,7 @@ assert.equal(saved.status, 200)
 assert.deepEqual(JSON.parse(saved.body), {
   enabled: false,
   douyinSearch: false,
+  hardsubPriority: 'asr',
   cacheTtlMs: 3600000,
   cacheExpire: true,
   cacheDays: 7,
@@ -310,6 +312,7 @@ const rawSaved = JSON.parse(fs.readFileSync(path.join(home, 'ui-settings.json'),
 assert.equal(rawSaved.cacheTtlMs, 3600000)
 assert.equal(routingSection.text(), '', 'a disabled plugin (enabled:false) must publish no routing rule')
 assert.equal('cookiesPath' in rawSaved, false, 'saving the UI must not freeze Config-only keys')
+assert.equal('hardsubPriority' in rawSaved, false, 'an unrelated write must not persist the priority default')
 const fullSave = await call('POST', JSON.stringify({ enabled: true, cacheTtlMs: 86400000, cacheExpire: true, cacheDays: 7, cacheLimitEnabled: false, cacheLimitGb: 20, accentColor: '#0a84ff', processLimit: 10 }))
 assert.equal(JSON.parse(fullSave.body).cacheLimitEnabled, false, 'an explicit capacity opt-out overrides the default')
 assert.equal(fullSave.status, 200, 'the exact full settings body must save')
@@ -336,6 +339,43 @@ const hostile = await call('POST', JSON.stringify({ accentColor: 'red;}body{disp
 assert.equal(JSON.parse(hostile.body).accentColor, '#0a84ff', 'non-hex accent must fall back to the default')
 const restored = await call('POST', JSON.stringify({ accentColor: '#0a84ff' }))
 assert.equal(JSON.parse(restored.body).accentColor, '#0a84ff')
+
+const prioritySaved = await call('POST', JSON.stringify({ hardsubPriority: ' OCR ' }))
+assert.equal(prioritySaved.status, 200)
+assert.equal(JSON.parse(prioritySaved.body).hardsubPriority, 'ocr')
+assert.equal(JSON.parse((await call('GET')).body).hardsubPriority, 'ocr')
+const savedPriority = () => JSON.parse(fs.readFileSync(path.join(home, 'ui-settings.json'), 'utf8')).hardsubPriority
+assert.equal(savedPriority(), 'ocr')
+const invalidPriority = await call('POST', JSON.stringify({ hardsubPriority: 'invalid' }))
+assert.equal(invalidPriority.status, 200)
+assert.equal(JSON.parse(invalidPriority.body).hardsubPriority, 'asr')
+assert.equal(savedPriority(), 'asr')
+
+// Another writer publishes preferences while the host is waiting for the shared lock.
+{
+  const target = path.join(home, 'ui-settings.json')
+  const lock = target + '.lock'
+  fs.closeSync(fs.openSync(lock, 'wx'))
+  const waitingWrite = call('POST', JSON.stringify({ cacheDays: 17 }))
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    const written = JSON.parse(fs.readFileSync(target, 'utf8'))
+    assert.notEqual(written.cacheDays, 17)
+    fs.writeFileSync(target, JSON.stringify({ ...written, hardsubPriority: 'ocr', cacheExpire: 'false', cacheLimitEnabled: 'false', douyinSearch: 'false' }))
+  } finally {
+    fs.unlinkSync(lock)
+  }
+  const response = await waitingWrite
+  assert.equal(response.status, 200)
+  const merged = JSON.parse(response.body)
+  assert.equal(merged.cacheDays, 17)
+  assert.equal(merged.hardsubPriority, 'ocr')
+  assert.equal(merged.cacheExpire, false)
+  assert.equal(merged.cacheLimitEnabled, false)
+  assert.equal(merged.douyinSearch, false)
+  assert.equal(fs.existsSync(lock), false)
+  await call('POST', JSON.stringify({ hardsubPriority: 'asr', cacheDays: 7, cacheExpire: true }))
+}
 
 // Bilibili cookies: only the path is stored, and control characters are refused
 // so the value can be passed as a single CLI argument.
@@ -419,6 +459,16 @@ const missingAsrHint = JSON.parse(missingAsrCard[0].text).setup_hint
 assert.match(missingAsrHint, /setup-local-asr/)
 assert.match(missingAsrHint, /Settings → Cloud/)
 assert.match(missingAsrHint, /explicit consent/)
+for (const code of ['E_CLOUD_ASR', 'E_ASR_FAILED']) {
+  const failedCard = registeredTool.output.render({}, { ok: false, error: { code } })
+  const failedPayload = JSON.parse(failedCard[0].text)
+  assert.equal(failedPayload.error.code, code)
+  assert.match(failedPayload.setup_hint, /failure in plain language/)
+  assert.match(failedPayload.setup_hint, /setup-local-asr/)
+  assert.match(failedPayload.setup_hint, /SenseVoice ~229 MB/)
+  assert.match(failedPayload.setup_hint, /Settings → Cloud/)
+  assert.match(failedPayload.setup_hint, /explicit consent/)
+}
 
 // Exercise the actual interpreter probe with and without both SenseVoice APIs.
 {
@@ -1581,6 +1631,17 @@ await __test.waitForEngineReady()
     assert.equal(nativeStatus.ocr.engine, 'Windows OCR')
     assert.equal(nativeStatus.ocr.zero_install, true)
     assert.equal(nativeStatus.canInstall.ocr, false)
+    const liteOcr = { available: true, zero_install: true, engine: 'Built-in OCR', engine_package: 'lite_ocr', model: 'PP-OCRv4' }
+    writeModels(liteOcr, { extra: 'fast-asr' })
+    const lite = await call('GET', undefined, { path: '/api/video2agent/setup', url: '/api/video2agent/setup?refresh=1' })
+    assert.equal(lite.status, 200)
+    const liteStatus = JSON.parse(lite.body)
+    assert.equal(liteStatus.ocr.ok, true)
+    assert.equal(liteStatus.ocr.detail, '已就绪（PP-OCRv4，内置）')
+    assert.equal(liteStatus.ocr.engine_package, 'lite_ocr')
+    assert.equal(liteStatus.ocr.zero_install, true)
+    assert.equal(liteStatus.canInstall.ocr, false)
+    writeModels(nativeOcr, { extra: 'fast-asr' })
     const alreadyReady = await call('POST', JSON.stringify({ action: 'install-ocr' }), { path: '/api/video2agent/setup' })
     assert.equal(JSON.parse(alreadyReady.body).already, true)
     assert.equal(pipCalls.length, 2, 'system OCR should not need an install')
@@ -2134,7 +2195,7 @@ assert.equal(noOverview.overview, null, 'overview=0 must skip the overview spawn
 writeSidecar('job_stale', 'running', 16000)
 process.env.VIDEO2AGENT_BIN = 'definitely-missing-video2agent-binary-xyz'
 const stale = await call('GET', undefined, { path: '/api/video2agent/job', url: '/api/video2agent/job?id=job_stale' })
-assert.equal(stale.status, 404, 'a running sidecar older than 15s must fall back to the CLI')
+assert.equal(stale.status, 503, 'a stale running sidecar and unavailable CLI must keep the job retryable')
 process.env.VIDEO2AGENT_BIN = 'video2agent'
 
 // shortlist validates the model's choice, then the Host starts the selected

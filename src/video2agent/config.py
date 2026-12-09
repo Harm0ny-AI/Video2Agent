@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "asr_cpu_threads": 0,
     "cloud_provider": "siliconflow",
     "cloud_base_url": "https://api.siliconflow.cn/v1",
-    "cloud_asr_model": "XingChenAGI/XingChenASR-V3.2-Ultra",
+    "cloud_asr_model": "FunAudioLLM/SenseVoiceSmall",
     "cloud_ocr_model": "deepseek-ai/DeepSeek-OCR",
     "cloud_ocr_enabled": False,
     "ocr_local_config": None,
@@ -37,6 +37,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "source_retention_days": 7,
     "ocr_max_frames": 120,
     "default_profile": "auto",
+    "hardsub_ocr": "auto",
     "ytdlp_format": "bv*[height<=1080]+ba/b[height<=1080]/b",
     "cookies_file": None,
     "mirror": None,
@@ -84,6 +85,10 @@ class Config:
         return self.home / "config.json"
 
     def get(self, key: str, default: Any = None) -> Any:
+        if key == "hardsub_ocr":
+            mode = os.environ.get("VIDEO2AGENT_HARDSUB_OCR", "").strip().lower()
+            if mode in {"auto", "always", "off"}:
+                return mode
         if key in self.overrides:
             return self.overrides[key]
         return self.data.get(key, DEFAULT_CONFIG.get(key, default))

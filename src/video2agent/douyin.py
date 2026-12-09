@@ -360,8 +360,8 @@ def play_urls(item: dict[str, Any]) -> list[str]:
     urls: list[str] = []
     if uri:
         urls.extend([
-            PLAY.format(ratio="1080p", uri=uri),
             PLAY.format(ratio="720p", uri=uri),
+            PLAY.format(ratio="1080p", uri=uri),
             PLAY_FALLBACK.format(uri=uri),
         ])
     watermark = str(item.get("play_url") or "")

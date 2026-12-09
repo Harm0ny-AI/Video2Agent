@@ -9,16 +9,17 @@ import tempfile
 import time
 from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 from .config import ASR_SETTINGS_HINT, Config
 from .db import Database, has_local_media, media_lock_path, media_state
 from .errors import OcrFailed
+from .ingest_jobs import check_canceled, wait_for_claim
 from .lazy import LazyModule, lazy_call
 from .links import (
     canonical_video_url,
@@ -46,6 +47,7 @@ from .text import (
     tokens_for_search,
     transcribe_with_faster_whisper,
 )
+from .ui_settings import read_ui_settings
 from .util import (
     Video2AgentError,
     ensure_dir,
@@ -55,7 +57,6 @@ from .util import (
     now_iso,
     sha256_file,
     stable_id,
-    try_file_lock,
 )
 
 # Read commands (search/overview/transcript/map/compare) do not need the media,
@@ -67,6 +68,8 @@ Image = LazyModule("PIL.Image")
 cloud = LazyModule("video2agent.cloud")
 community_context = LazyModule("video2agent.community")
 fast_asr = LazyModule("video2agent.fast_asr")
+hardsub_ocr = LazyModule("video2agent.hardsub_ocr")
+lite_ocr = LazyModule("video2agent.lite_ocr")
 local_models = LazyModule("video2agent.local_models")
 
 verify_caption_audio = lazy_call("video2agent.caption_verify", "verify_caption_audio")
@@ -76,9 +79,11 @@ caption_track_mismatch = lazy_call("video2agent.captions", "caption_track_mismat
 caption_track_trusted = lazy_call("video2agent.captions", "caption_track_trusted")
 extract_audio = lazy_call("video2agent.media", "extract_audio")
 extract_frame = lazy_call("video2agent.media", "extract_frame")
+extract_embedded_subtitle = lazy_call("video2agent.media", "extract_embedded_subtitle")
 extract_frames_batch = lazy_call("video2agent.media", "extract_frames_batch")
 probe = lazy_call("video2agent.media", "probe")
 scene_times = lazy_call("video2agent.media", "scene_times")
+os_ocr_available = lazy_call("video2agent.os_ocr", "os_ocr_available")
 bilibili_view_metadata = lazy_call("video2agent.sources", "bilibili_view_metadata")
 fetch_metadata = lazy_call("video2agent.sources", "fetch_metadata")
 resolve_source = lazy_call("video2agent.sources", "resolve_source")
@@ -514,20 +519,6 @@ def _cloud_ocr_boxes(cfg: Config, image_path: str | Path, *, tiles: bool = False
     }]
 
 
-@contextmanager
-def _media_lock(cfg: Config, video_id: str) -> Iterator[None]:
-    path = media_lock_path(cfg.home, video_id)
-    deadline = time.monotonic() + 7200
-    while True:
-        with try_file_lock(path) as acquired:
-            if acquired:
-                yield
-                return
-        if time.monotonic() >= deadline:
-            raise Video2AgentError("E_MEDIA_BUSY", "视频仍在准备中。", "请稍后重试。")
-        time.sleep(0.1)
-
-
 def _caption_coverage(segments: list[dict[str, Any]], duration: int) -> float:
     covered = end = 0
     for segment in sorted(segments, key=lambda s: s["start_ms"]):
@@ -564,9 +555,20 @@ def _verify_restored_source(video: dict[str, Any], resolved: dict[str, Any]) -> 
         )
 
 
+def _hardsub_duration_limit(cfg: Config) -> int | None:
+    return None if cfg.get("hardsub_ocr") == "always" else hardsub_ocr.MAX_DURATION_SEC
+
+
+def _hardsub_eligible(cfg: Config, duration_ms: int) -> bool:
+    if cfg.get("hardsub_ocr") == "off" or duration_ms <= 0:
+        return False
+    limit = _hardsub_duration_limit(cfg)
+    return (limit is None or duration_ms <= limit * 1000) and (os_ocr_available() or lite_ocr.lite_ocr_runtime_available())
+
+
 def _try_deferred_ingest(
     cfg: Config, ref: dict[str, Any], url: str, *, profile: str,
-    language: str | None, collection: str | None, progress: Progress,
+    language: str | None, collection: str | None, progress: Progress, allow_public: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, tuple[list[dict[str, Any]], dict[str, Any] | None] | None]:
     """Attempt a caption-only commit and return the download options on fallback."""
     platform = "youtube" if ref.get("platform") == "youtube" else "bilibili"
@@ -594,12 +596,13 @@ def _try_deferred_ingest(
             if not cid:
                 return False, metadata, None
             cc = bilibili_captions(
-                ref["bvid"], cfg, attempts=1, duration_ms=duration, page=page, cid=cid, require_login=True,
+                ref["bvid"], cfg, attempts=1, duration_ms=duration, page=page, cid=cid, require_login=not allow_public,
                 title=metadata.get("title"), description=metadata.get("description"), tags=metadata.get("tags"),
             )
             track = cc.get("track") or {}
-            if not cc.get("logged_in") or track.get("kind") != "ai":
-                return False, metadata, None
+            if track.get("kind") != "ai" or (not allow_public and not cc.get("logged_in")):
+                # Keep full media verification for human tracks.
+                return False, metadata, (cc["segments"], track) if allow_public and cc.get("segments") else None
             segments = cc.get("segments") or []
     except (Video2AgentError, ValueError, TypeError, OverflowError):
         return False, metadata, captions
@@ -609,6 +612,42 @@ def _try_deferred_ingest(
     if (not track or not segments or _caption_coverage(segments, duration) < 0.35
             or any(s["start_ms"] >= duration or s["end_ms"] > duration * 1.05 for s in segments)):
         return False, metadata, captions
+    _save_deferred_video(cfg, ref, url, metadata, duration, segments, track,
+                         profile=profile, language=language, collection=collection, progress=progress)
+    return True, None, None
+
+
+def _quick_community(cfg: Config, ref: dict[str, Any], url: str,
+                     metadata: dict[str, Any], duration: int) -> dict[str, Any]:
+    """Give a metadata-only result a small budget for public audience context."""
+    if ref.get("platform") == "youtube":
+        fetch = {"comments": lambda: community_context.fetch_youtube_comments(url, cfg, limit=5, timeout=3)}
+    else:
+        fetch = {}
+        aid = metadata.get("aid") or ref.get("av_id")
+        cid = metadata.get("cid")
+        if aid:
+            fetch["comments"] = lambda: community_context.fetch_bilibili_comments(aid, cfg, limit=5, timeout=3)
+        if cid:
+            fetch["danmaku"] = lambda: community_context.fetch_bilibili_danmaku(cid, duration_ms=duration, timeout=3)
+
+    result = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {pool.submit(read): key for key, read in fetch.items()}
+        for future in as_completed(pending):
+            try:
+                result[pending[future]] = future.result()
+            except Exception:
+                # Reactions are optional and may be disabled or unavailable.
+                continue
+    return result
+
+
+def _save_deferred_video(
+    cfg: Config, ref: dict[str, Any], url: str, metadata: dict[str, Any],
+    duration: int, segments: list[dict[str, Any]], track: dict[str, Any] | None, *,
+    profile: str, language: str | None, collection: str | None, progress: Progress,
+) -> None:
     max_min = int(cfg.get("max_duration_min") or 480)
     if duration > max_min * 60_000:
         raise Video2AgentError("E_TOO_LONG", f"Video is {format_duration(duration)}, limit is {max_min} min.",
@@ -619,25 +658,27 @@ def _try_deferred_ingest(
     vid = stable_id("vid", url)
     title = normalize_text(metadata.get("title") or ref.get("bvid") or ref.get("youtube_id") or url)
     meta = source_metadata(metadata)
-    meta.update(media_state="deferred", analysis_metrics={
-        "profile": profile, "transcript_source": "caption", "caption_track": track,
+    meta.update({key: metadata[key] for key in ("comments", "danmaku") if key in metadata})
+    meta.update(media_state="deferred", speech_setup_needed=not segments, analysis_metrics={
+        "profile": profile, "transcript_source": "caption" if segments else "none", "caption_track": track,
         "analysis_version": ANALYSIS_VERSION, "ocr_budget": 0,
     })
+    warnings = [] if segments else [_warn("NO_TRANSCRIPT", "Subtitles and speech recognition are unavailable.")]
     progress("indexing", 0.84, "写入索引")
     with Database(cfg.db_path) as db, db.conn:
         db.upsert_video({
             "id": vid, "source_kind": "url", "source_uri": url, "source_path": None,
             "sha256": None, "source_size": None, "source_mtime_ns": None, "media_released_at": None,
             "width": None, "height": None, "fps": None, "duration_ms": duration,
-            "title": title, "platform": platform, "language": language or _detect_language(segments),
+            "title": title, "platform": ref.get("platform") or "bilibili", "language": language or _detect_language(segments),
             "status": "ready", "analysis_version": ANALYSIS_VERSION,
-            "meta_json": json.dumps(meta, ensure_ascii=False), "warnings_json": "[]",
+            "meta_json": json.dumps(meta, ensure_ascii=False),
+            "warnings_json": json.dumps(warnings, ensure_ascii=False),
         }, commit=False)
         db.clear_video_analysis(vid, keep_evidence=True, commit=False)
         db.insert_segments(vid, segments, commit=False)
         if collection:
             db.add_to_collection(collection, vid, commit=False)
-    return True, None, None
 
 
 def analyze(
@@ -663,10 +704,39 @@ def analyze(
     canonical = str((ref or {}).get("url") or lookup)
     vid = stable_id("vid", canonical)
     online = canonical.lower().startswith(("http://", "https://"))
-    with (_media_lock(cfg, vid) if online else nullcontext()):
-        return _analyze(cfg, canonical, ref=ref, profile=profile, media=media, language=language,
-                        collection=collection, force=force, job_id=job_id, progress=progress,
-                        reselect_ocr=reselect_ocr)
+    resolved = None if online else resolve_source(canonical, cfg)
+    if resolved is not None:
+        vid = _video_id_for(resolved)
+
+    def waiting() -> None:
+        if job_id:
+            with Database(cfg.db_path) as db:
+                db.update_job(job_id, state="queued", stage="queued", message="Waiting for this video.")
+
+    with wait_for_claim(media_lock_path(cfg.home, vid), check=lambda: check_canceled(cfg.home, job_id),
+                        waiting=waiting):
+        if job_id:
+            with Database(cfg.db_path) as db:
+                db.update_job(job_id, state="running", stage="resolving", started_at=now_iso(),
+                              message="Preparing video.")
+        try:
+            return _analyze(cfg, canonical, ref=ref, profile=profile,
+                            media=media, resolved_source=resolved,
+                            language=language, collection=collection, force=force, job_id=job_id,
+                            progress=progress, reselect_ocr=reselect_ocr)
+        except Exception as exc:
+            if job_id:
+                with Database(cfg.db_path) as db:
+                    job = db.get_job(job_id)
+                    if job and job.get("video_id"):
+                        state = "canceled" if getattr(exc, "code", None) == "E_CANCELED" else "failed"
+                        with db.conn:
+                            db.conn.execute(
+                                "UPDATE videos SET status=? WHERE id=? AND status='analyzing' "
+                                "AND json_valid(meta_json) AND json_extract(meta_json, '$.analysis_job_id')=?",
+                                [state, job["video_id"], job_id],
+                            )
+            raise
 
 
 def _analyze(
@@ -676,6 +746,7 @@ def _analyze(
     progress: Progress | None = None, reselect_ocr: bool = False,
     binding: dict[str, Any] | None = None, need_index: bool = True,
     restore_from: dict[str, Any] | None = None,
+    resolved_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     progress = progress or _noop
     warnings: list[dict[str, Any]] = []
@@ -691,15 +762,19 @@ def _analyze(
 
     last_job_write = {"at": 0.0, "stage": ""}
 
+    def cancel() -> None:
+        check_canceled(cfg.home, job_id)
+
+    cancel_options = {"check_cancel": cancel} if job_id else {}
+
     def step(stage: str, pct: float, msg: str, position_ms: int | None = None) -> None:
+        cancel()
         progress(stage, pct, msg)
         if job_id:
-            # `progress` already writes the job row (cli.py). Writing it again for every
-            # ASR segment doubled the writes: 461 segments meant 922 rows and 6.04s of a
-            # 20-minute ingest spent on duplicate updates. A stage change writes at once;
-            # inside one stage, at most once per second.
+            # Write phase transitions immediately; coalesce only high-frequency
+            # position ticks within the same stage.
             now = time.perf_counter()
-            if stage == last_job_write["stage"] and now - last_job_write["at"] < 1.0:
+            if position_ms is not None and stage == last_job_write["stage"] and now - last_job_write["at"] < 1.0:
                 return
             last_job_write["at"] = now
             last_job_write["stage"] = stage
@@ -709,21 +784,35 @@ def _analyze(
                     fields["position_ms"] = int(max(0, position_ms))
                 db.update_job(job_id, **fields)
 
-    provisional = stable_id("vid", canonical)
+    def heavy(pct: float):
+        return wait_for_claim(
+            cfg.home / "locks" / "heavy-compute.lock",
+            check=cancel,
+            waiting=lambda: step("waiting_compute", pct, "Waiting to continue analysis."),
+        )
+
+    provisional = _video_id_for(resolved_source) if resolved_source is not None else stable_id("vid", canonical)
     restore = restore_from
     cache_slot = "source-" + uuid4().hex if restore else None
     upgrade = None
     with Database(cfg.db_path) as db:
-        cached = db.get_video(provisional) if canonical.lower().startswith(("http://", "https://")) else None
+        cached = db.get_video(provisional)
         if cached and cached["status"] == "ready":
+            cached_meta = cached.get("meta") or {}
+            if binding is None and cached_meta.get("speech_setup_needed"):
+                untried_hardsubs = not (cached_meta.get("analysis_metrics") or {}).get("hardsub_ocr")
+                force = (force or cloud.asr_ready(cfg) or _local_asr_route(cfg)[1] is not None
+                         or (profile != "source_only" and untried_hardsubs
+                             and _hardsub_eligible(cfg, int(cached.get("duration_ms") or 0))))
             if binding is None and (media_state(cached) == "deferred" or (cached.get("meta") or {}).get("media_index_pending")):
-                if media == "lazy" and not force:
+                if media in {"auto", "lazy"} and not force:
                     if collection:
                         db.add_to_collection(collection, provisional)
                     if job_id:
                         db.update_job(job_id, video_id=provisional, duration_ms=cached.get("duration_ms"))
                     return overview(cfg, provisional)
-                upgrade = cached
+                if not force:
+                    upgrade = cached
             elif binding is None and not force:
                 if not Path(str(cached.get("source_path") or "")).is_file():
                     restore = cached
@@ -757,13 +846,29 @@ def _analyze(
     if first_binding:
         source_options["skip_subtitles"] = True
     elif (
-        binding is None and media == "lazy" and profile != "source_only"
+        binding is None and media in {"auto", "lazy"} and profile != "source_only"
         and (ref or {}).get("kind") in {"youtube", "bv"}
-        and (cached is None or (cached["status"] != "ready" and not has_local_media(cached)))
+        and (cached is None or (force and not has_local_media(cached))
+             or (cached["status"] != "ready" and not has_local_media(cached)))
     ):
         deferred, metadata, prefetched_captions = _try_deferred_ingest(
             cfg, ref, canonical, profile=profile, language=language, collection=collection, progress=step,
+            allow_public=media == "auto",
         )
+        if media == "auto" and not deferred and metadata and not prefetched_captions and not cloud.asr_ready(cfg):
+            try:
+                duration = round(float(metadata.get("duration") or 0) * 1000)
+            except (ValueError, TypeError, OverflowError):
+                duration = 0
+            if (duration > 0 and not metadata.get("is_live")
+                    and metadata.get("live_status") not in {"is_live", "is_upcoming", "post_live"}
+                    and _local_asr_route(cfg)[1] is None
+                    and not _hardsub_eligible(cfg, duration)
+                    and (not cached or (cached.get("meta") or {}).get("speech_setup_needed"))):
+                metadata = {**metadata, **_quick_community(cfg, ref, canonical, metadata, duration)}
+                _save_deferred_video(cfg, ref, canonical, metadata, duration, [], None,
+                                     profile=profile, language=language, collection=collection, progress=step)
+                deferred = True
         if deferred:
             result = overview(cfg, provisional)
             if job_id:
@@ -783,6 +888,8 @@ def _analyze(
             "language": binding["language"], "meta": binding["meta"],
             "probe": {k: binding[k] for k in ("duration_ms", "width", "height", "fps")},
         }
+    elif resolved_source is not None:
+        resolved = resolved_source
     else:
         if index_only:
             source_options["skip_subtitles"] = True
@@ -801,6 +908,7 @@ def _analyze(
     if first_binding:
         _check_media_binding(binding, resolved, duration, info)
         resolved.update(meta=binding["meta"], title=binding["title"], platform=binding["platform"])
+        warnings.extend(binding["warnings"])
     elif index_only:
         _verify_restored_source(binding, resolved)
         resolved["meta"] = binding["meta"]
@@ -883,6 +991,10 @@ def _analyze(
             "warnings_json": json.dumps(warnings, ensure_ascii=False),
         }
         if not preserve_ready:
+            if job_id:
+                video_row["meta_json"] = json.dumps({
+                    **(resolved.get("meta") or {}), "analysis_job_id": job_id,
+                }, ensure_ascii=False)
             db.upsert_video(video_row)
         if collection and not preserve_ready:
             db.add_to_collection(collection, vid)
@@ -897,7 +1009,7 @@ def _analyze(
             step("done", 1.0, "源文件已就绪")
         return {"ok": True, "video_id": vid, "path": resolved["path"], "title": resolved.get("title"), "profile": profile}
 
-    # 1) Transcript: captions first, ASR fallback.
+    # 1) Transcript: caption tracks first, then route between speech and picture subtitles.
     step("transcribing", 0.10, "读取字幕/转写")
     stored_segments: list[dict[str, Any]] = []
     if binding is not None:
@@ -934,6 +1046,18 @@ def _analyze(
         except Exception as e:
             warnings.append(_warn("CAPTION_PARSE", f"字幕解析失败：{cp.name}: {e}", remedy="检查字幕编码/格式"))
 
+    if not segments and binding is None and info.get("subtitle_streams"):
+        with tempfile.TemporaryDirectory(prefix="v2a-captions-") as directory:
+            for index in range(int(info["subtitle_streams"])):
+                track_path = Path(directory) / f"track-{index}.srt"
+                try:
+                    if extract_embedded_subtitle(resolved["path"], track_path, index, home=cfg.home):
+                        segments = parse_subtitle_file(track_path, source="caption")
+                        if segments:
+                            break
+                except (Video2AgentError, OSError, ValueError):
+                    continue
+
     # A sidecar with only a handful of cues is not a transcript. The ToS SRT
     # covered 14 cues / 31s of a 180s film (17%): it was accepted with
     # transcript=true, then search said "engine" was absent and transcript
@@ -969,6 +1093,7 @@ def _analyze(
     # Which subtitle tracks the video offers (lan / lan_doc / kind), for metrics.
     caption_tracks: list[dict[str, Any]] = []
     bvid = extract_bvid(str(resolved.get("uri") or "")) if str(resolved.get("platform") or "").lower() == "bilibili" else None
+    prior_metrics = {}
     if binding is not None:
         prior_metrics = binding["meta"]["analysis_metrics"]
         transcript_source = prior_metrics.get("transcript_source")
@@ -1109,10 +1234,10 @@ def _analyze(
             )
             if caption_check.get("verdict") == "mismatch":
                 mismatch = True
-                warnings.append(_warn("CAPTION_AUDIO_MISMATCH", "字幕与原片语音不一致，已改用语音识别。"))
+                warnings.append(_warn("CAPTION_AUDIO_MISMATCH", "已丢弃与原片语音不一致的字幕。"))
         if mismatch:
             if not any(w["code"] in {"CAPTION_TRACK_MISMATCH", "CAPTION_AUDIO_MISMATCH"} for w in warnings):
-                warnings.append(_warn("CAPTION_TRACK_MISMATCH", "字幕与原片时长不匹配，已改用语音识别。"))
+                warnings.append(_warn("CAPTION_TRACK_MISMATCH", "已丢弃与原片时长不匹配的字幕。"))
             segments, transcript_source, caption_track = [], None, None
     if binding is None and segments and transcript_source == "caption" and caption_track and info.get("has_audio"):
         kind = str(caption_track.get("kind") or "")
@@ -1215,27 +1340,102 @@ def _analyze(
     # NO_TRANSCRIPT + "download a model", which is wrong for the first case).
     asr_info: dict[str, Any] | None = prior_metrics.get("asr") if index_only else None
     cloud_empty = False
-    if not index_only and not segments and info.get("has_audio"):
+    metadata_only = first_binding and binding["meta"].get("speech_setup_needed")
+    hardsub_metrics = prior_metrics.get("hardsub_ocr") if binding else None
+
+    def read_hardsubs() -> None:
+        nonlocal segments, transcript_source, hardsub_metrics
+        if not _hardsub_eligible(cfg, duration):
+            return
+        step("transcribing", 0.18, "正在读取画面字幕")
+
+        def subtitle_progress(done: int, total: int) -> None:
+            step("transcribing", 0.18 + 0.10 * done / max(1, total), "正在读取画面字幕",
+                 min(duration, round(duration * done / max(1, total))))
+
+        subtitles = hardsub_ocr.extract_hardsub_transcript(
+            resolved["path"], duration_ms=duration, language=language, platform=platform_lower,
+            title=resolved.get("title"), home=cfg.home, max_duration_sec=_hardsub_duration_limit(cfg),
+            check_cancel=cancel, progress=subtitle_progress,
+            scan_lock=lambda: heavy(0.18),
+        )
+        status = subtitles["status"]
+        hardsub_metrics = {**subtitles["metrics"], "status": status}
+        if status == "accepted":
+            segments = [{**cue, "source": "hardsub_ocr"} for cue in subtitles["segments"]]
+            transcript_source = "hardsub_ocr"
+            if metadata_only:
+                warnings[:] = [w for w in warnings if w.get("code") != "NO_TRANSCRIPT"]
+        else:
+            message = {
+                "inconclusive": "没有确认到持续出现的画面字幕。",
+                "language_unavailable": "文字识别暂不支持这条视频的字幕语言。",
+                "budget_exhausted": "视频超出自动读取画面字幕的范围。",
+                "read_failed": "未能完整读取画面字幕。",
+                "unavailable": "画面文字识别暂不可用。",
+            }[status]
+            language_setup = (status == "language_unavailable"
+                              and not cloud.asr_ready(cfg) and _local_asr_route(cfg)[1] is None)
+            warnings.append(_warn(
+                "HARDSUB_LANGUAGE_SETUP" if language_setup else "HARDSUB_TRANSCRIPT_SKIPPED",
+                message, severity="info",
+                remedy="可在系统语言设置中添加相应的文字识别语言。" if language_setup else None,
+            ))
+
+    def asr_route() -> tuple[bool, bool, str | None]:
+        cloud_ready = cloud.asr_ready(cfg)
+        runtime_available, model = (False, None) if cloud_ready else _local_asr_route(cfg)
+        return cloud_ready, runtime_available, model
+
+    has_audio = bool(info.get("has_audio"))
+    hardsub_mode = cfg.get("hardsub_ocr")
+    can_read_hardsubs = (not index_only and not segments
+                         and (not metadata_only or hardsub_metrics is None)
+                         and info.get("has_video", True) and hardsub_mode != "off")
+    route = None
+    hardsubs_after_asr = False
+    if can_read_hardsubs:
+        if hardsub_mode == "auto" and has_audio and not metadata_only:
+            route = asr_route()
+            cloud_ready, _, model = route
+            if cloud_ready or model is not None:
+                priority = read_ui_settings(cfg).get("hardsubPriority", "asr")
+                hardsubs_after_asr = priority != "ocr"
+        if not hardsubs_after_asr:
+            read_hardsubs()
+
+    if not index_only and not metadata_only and not segments and has_audio:
         try:
-            cloud_ready = cloud.asr_ready(cfg)
-            runtime_available, asr_model = _local_asr_route(cfg) if not cloud_ready else (False, None)
+            cloud_ready, runtime_available, asr_model = route if route is not None else asr_route()
             if not cloud_ready and asr_model is None:
                 raise Video2AgentError(
                     "E_ASR_NOT_CONFIGURED" if runtime_available else "E_ASR_MISSING",
                     "这条视频没有字幕，语音识别尚未就绪。",
-                    ASR_SETTINGS_HINT,
+                    None if media == "auto" else ASR_SETTINGS_HINT,
                 )
             audio = work_dir / "audio.wav"
             audio_extracted = cloud_ready or not fast_asr.is_fast_asr_model(asr_model or "")
             if audio_extracted:
-                step("transcribing", 0.16, "提取音频")
-                extract_audio(resolved["path"], audio, home=cfg.home)
+                with (nullcontext() if cloud_ready else heavy(0.16)):
+                    step("transcribing", 0.16, "提取音频")
+                    extract_audio(resolved["path"], audio, home=cfg.home, **cancel_options)
             cloud_done = False
             if cloud_ready:
                 step("transcribing", 0.18, "云端语音识别")
                 cloud_started = time.perf_counter()
                 try:
-                    cloud_result = cloud.transcribe(cfg, audio)
+                    def cloud_progress(done: int, total: int) -> None:
+                        if done:
+                            step("transcribing", 0.18 + 0.10 * done / max(1, total),
+                                 f"Recognizing speech: {done}/{total} parts.")
+
+                    cloud_options = {}
+                    if job_id or progress is not _noop:
+                        cloud_options = {
+                            "check_cancel": cancel,
+                            "progress": cloud_progress,
+                        }
+                    cloud_result = cloud.transcribe(cfg, audio, **cloud_options)
                     segments = cloud_result.get("segments") or []
                     transcript_source = "cloud_asr"
                     cloud_done = bool(segments)
@@ -1256,6 +1456,8 @@ def _analyze(
                     else:
                         raise Video2AgentError("E_CLOUD_ASR_EMPTY", "云端识别没有检测到人声。")
                 except Exception as exc:
+                    if getattr(exc, "code", None) in {"E_CANCELED", "E_BUSY"}:
+                        raise
                     # A provider timeout/JSON error is not a Video2AgentError;
                     # without wrapping it the outer generic except ends the ASR
                     # branch and the local fallback never runs.
@@ -1311,25 +1513,27 @@ def _analyze(
                 def _asr_stage(message: str) -> None:
                     step("transcribing", 0.18, message)
 
-                if use_fast:
-                    asr_segments, lang = fast_asr.transcribe_with_fast_asr(
-                        audio if audio_extracted else resolved["path"], home=cfg.home, model=asr_model,
-                        language=asr_language, progress=_asr_progress, stage=_asr_stage,
-                    )
-                else:
-                    asr_segments, lang = transcribe_with_faster_whisper(
-                        audio,
-                        model_size=asr_model,
-                        device=str(cfg.get("asr_device") or "auto"),
-                        compute_type=str(cfg.get("asr_compute_type") or "int8"),
-                        language=asr_language,
-                        beam_size=int(cfg.get("asr_beam_size") or 1),
-                        word_timestamps=bool(cfg.get("asr_word_timestamps")),
-                        cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
-                        progress=_asr_progress,
-                        stage=_asr_stage,
-                        local_files_only=True,
-                    )
+                with heavy(0.20):
+                    step("transcribing", 0.20, "Recognizing speech.")
+                    if use_fast:
+                        asr_segments, lang = fast_asr.transcribe_with_fast_asr(
+                            audio if audio_extracted else resolved["path"], home=cfg.home, model=asr_model,
+                            language=asr_language, progress=_asr_progress, stage=_asr_stage,
+                        )
+                    else:
+                        asr_segments, lang = transcribe_with_faster_whisper(
+                            audio,
+                            model_size=asr_model,
+                            device=str(cfg.get("asr_device") or "auto"),
+                            compute_type=str(cfg.get("asr_compute_type") or "int8"),
+                            language=asr_language,
+                            beam_size=int(cfg.get("asr_beam_size") or 1),
+                            word_timestamps=bool(cfg.get("asr_word_timestamps")),
+                            cpu_threads=int(cfg.get("asr_cpu_threads") or 0),
+                            progress=_asr_progress,
+                            stage=_asr_stage,
+                            local_files_only=True,
+                        )
                 asr_failure = None
                 asr_info = {
                     "ran": True,
@@ -1362,6 +1566,8 @@ def _analyze(
                 except OSError:
                     pass
         except Video2AgentError as e:
+            if e.code in {"E_CANCELED", "E_BUSY"}:
+                raise
             warnings.append(_warn(e.code, e.message, remedy=e.remedy))
             if asr_failure is None or e.code != "E_ASR_MISSING":
                 asr_failure = e
@@ -1372,10 +1578,14 @@ def _analyze(
                 "语音识别失败。",
                 ASR_SETTINGS_HINT,
             )
-    elif not index_only and not info.get("has_audio"):
+    elif not index_only and not has_audio and transcript_source != "hardsub_ocr":
         warnings.append(_warn("NO_AUDIO", "视频没有音轨，只做画面分析。", severity="info", remedy="如需语音，提供带音轨的视频或字幕。"))
-    blocked = _asr_blocked_error(has_audio=bool(info.get("has_audio")), segments=segments, failure=asr_failure)
-    if blocked is not None:
+    if hardsubs_after_asr and not segments:
+        read_hardsubs()
+    blocked = _asr_blocked_error(has_audio=has_audio, segments=segments, failure=asr_failure)
+    missing_setup = blocked is not None and blocked.code in {"E_ASR_NOT_CONFIGURED", "E_ASR_MISSING"}
+    deferred_visuals = missing_setup and media == "auto"
+    if blocked is not None and not deferred_visuals:
         # The video has speech, no captions, and the ASR run failed. Returning
         # ready + an empty transcript is the fake success this tool must not do:
         # the caller gets ok:false and a command it can actually run.
@@ -1400,8 +1610,9 @@ def _analyze(
                     severity="warn",
                     remedy="不需要再下载模型；用 digest/frames 看画面，或提供字幕文件。",
                 ))
-            else:
-                warnings.append(_warn("NO_TRANSCRIPT", "没有可用字幕或转写，只能分析画面。", severity="warn", remedy=ASR_SETTINGS_HINT))
+            elif not metadata_only:
+                warnings.append(_warn("NO_TRANSCRIPT", "没有可用字幕或转写，可以查看视频信息和画面。",
+                                      remedy=None if media == "auto" else ASR_SETTINGS_HINT))
 
     for s in segments:
         s["text"] = normalize_text(s.get("text") or "")
@@ -1442,7 +1653,7 @@ def _analyze(
     if job_id and not preserve_ready and transcript_source == "caption" and segments:
         # Publish the validated text before visual work. Only explicit reads of
         # this video may use it while the job is still running.
-        meta = {**(resolved.get("meta") or {}), "transcript_ready_job": job_id}
+        meta = {**(resolved.get("meta") or {}), "transcript_ready_job": job_id, "analysis_job_id": job_id}
         with Database(cfg.db_path) as db, db.conn:
             row = db.conn.execute(
                 "UPDATE videos SET meta_json=?, warnings_json=? WHERE id=? AND status='analyzing' "
@@ -1455,73 +1666,90 @@ def _analyze(
                 caption_published = True
     tick("transcript")
 
-    if not need_index:
-        meta = {**binding["meta"], "media_state": "ready", "media_index_pending": True}
+    if not need_index or deferred_visuals or (media == "auto" and profile != "source_only"):
+        cancel()
+        meta = {**(resolved.get("meta") or {}), "media_state": "ready", "media_index_pending": True}
+        meta["speech_setup_needed"] = bool(not segments and (missing_setup or (binding and binding["meta"].get("speech_setup_needed"))))
         meta["analysis_metrics"] = {
-            **prior_metrics, "transcript_source": transcript_source or "none", "asr": asr_info,
+            **prior_metrics, "profile": profile, "ocr_budget": 0,
+            "transcript_source": transcript_source or "none", "asr": asr_info,
             "caption_track": caption_track, "caption_check": caption_check,
         }
+        if hardsub_metrics is not None:
+            meta["analysis_metrics"]["hardsub_ocr"] = hardsub_metrics
         with Database(cfg.db_path) as db, db.conn:
             if replace_transcript:
-                db.clear_video_analysis(vid, keep_evidence=True, commit=False)
-                db.insert_segments(vid, segments, commit=False)
+                previous_digest = existing.get("sha256") if existing else None
+                if transcript_source == "hardsub_ocr" and (
+                    not previous_digest or previous_digest == video_row["sha256"]
+                ):
+                    db.replace_segments(vid, segments, commit=False)
+                else:
+                    db.clear_video_analysis(vid, keep_evidence=True, commit=False)
+                    db.insert_segments(vid, segments, commit=False)
             db.upsert_video({**video_row, "status": "ready", "language": lang,
                              "warnings_json": json.dumps(warnings, ensure_ascii=False),
                              "meta_json": json.dumps(meta, ensure_ascii=False)}, commit=False)
+            if collection and preserve_ready:
+                db.add_to_collection(collection, vid, commit=False)
         return overview(cfg, vid)
 
     # 2) Scenes. Full shot detection costs ~27s of a ~90s warm ingest and only
     # decides chapter boundaries and where the sampled frames land; `fast` uses a
     # fixed 60s grid instead (chapters degrade to time buckets, frames stay spread).
-    step("scenes", 0.30, "检测镜头")
-    scene_seconds: list[float] = []
-    if profile == "fast":
-        scene_seconds = [float(t) for t in range(60, max(61, duration // 1000), 60)]
-    else:
-        try:
-            scene_seconds = scene_times(resolved["path"], threshold=0.05, home=cfg.home)
-        except Exception as e:
-            warnings.append(_warn("SCENE_FAILED", f"镜头检测失败，使用均匀分段：{e}", remedy="检查 ffmpeg"))
-    scenes = _build_scenes(duration, scene_seconds)
-    tick("scenes")
+    with heavy(0.30):
+        step("scenes", 0.30, "检测镜头")
+        scene_seconds: list[float] = []
+        if profile == "fast":
+            scene_seconds = [float(t) for t in range(60, max(61, duration // 1000), 60)]
+        else:
+            try:
+                scene_seconds = scene_times(resolved["path"], threshold=0.05, home=cfg.home, **cancel_options)
+            except Exception as e:
+                cancel()
+                warnings.append(_warn("SCENE_FAILED", f"镜头检测失败，使用均匀分段：{e}", remedy="检查 ffmpeg"))
+        scenes = _build_scenes(duration, scene_seconds)
+        tick("scenes")
 
-    # 3) Adaptive sampling + frames.
-    step("sampling", 0.38, "采样关键帧")
-    max_frames = {"fast": 40, "standard": 120, "deep": 240}.get(profile, 120)
-    times = _sample_times(duration, scenes, max_frames)
-    frame_dir = ensure_dir(work_dir / "frames")
-    from .media import frame_features
-    tasks = [(i, t, frame_dir / f"frame_{i:05d}.jpg") for i, t in enumerate(times)]
+        # 3) Adaptive sampling + frames.
+        step("sampling", 0.38, "采样关键帧")
+        max_frames = {"fast": 40, "standard": 120, "deep": 240}.get(profile, 120)
+        times = _sample_times(duration, scenes, max_frames)
+        frame_dir = ensure_dir(work_dir / "frames")
+        from .media import frame_features
+        tasks = [(i, t, frame_dir / f"frame_{i:05d}.jpg") for i, t in enumerate(times)]
 
-    def _extract_one(item: tuple[int, int, Path]) -> tuple[int, int, Path, str | None]:
-        i, t, out = item
-        try:
-            extract_frame(resolved["path"], t, out, width=1280, fmt="jpg", home=cfg.home)
-            return i, t, out, None
-        except Exception as e:
-            return i, t, out, str(e)
+        def _extract_one(item: tuple[int, int, Path]) -> tuple[int, int, Path, str | None]:
+            i, t, out = item
+            try:
+                extract_frame(resolved["path"], t, out, width=1280, fmt="jpg", home=cfg.home, **cancel_options)
+                return i, t, out, None
+            except Exception as e:
+                return i, t, out, str(e)
 
-    extracted: dict[int, tuple[int, Path]] = {}
-    workers = min(6, max(1, (os.cpu_count() or 4)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_extract_one, item) for item in tasks]
-        for done, fut in enumerate(as_completed(futures), start=1):
-            i, t, out, err = fut.result()
-            if err:
-                warnings.append(_warn("FRAME_FAILED", f"抽帧失败 {t}ms: {err}", severity="info"))
-            else:
-                extracted[i] = (t, out)
-            if done % 20 == 0 or done == len(tasks):
-                step("sampling", 0.38 + 0.18 * (done / max(1, len(tasks))), f"抽帧 {done}/{len(tasks)} · {format_timecode(t, millis=False)}", t)
+        extracted: dict[int, tuple[int, Path]] = {}
+        workers = min(6, max(1, (os.cpu_count() or 4)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_extract_one, item) for item in tasks]
+            for done, fut in enumerate(as_completed(futures), start=1):
+                i, t, out, err = fut.result()
+                cancel()
+                if err:
+                    warnings.append(_warn("FRAME_FAILED", f"抽帧失败 {t}ms: {err}", severity="info"))
+                else:
+                    extracted[i] = (t, out)
+                if done % 20 == 0 or done == len(tasks):
+                    step("sampling", 0.38 + 0.18 * (done / max(1, len(tasks))), f"抽帧 {done}/{len(tasks)} · {format_timecode(t, millis=False)}", t)
 
-    frames: list[dict[str, Any]] = []
-    prev_gray = None
-    for i in sorted(extracted):
-        t, out = extracted[i]
-        feats, prev_gray = frame_features(out, prev_gray)
-        feats.update({"pts_ms": int(t), "path": str(out), "ocr_status": "pending"})
-        feats["_thumb"] = _frame_thumb(prev_gray)
-        frames.append(feats)
+        frames: list[dict[str, Any]] = []
+        prev_gray = None
+        for i in sorted(extracted):
+            cancel()
+            t, out = extracted[i]
+            feats, prev_gray = frame_features(out, prev_gray)
+            feats.update({"pts_ms": int(t), "path": str(out), "ocr_status": "pending"})
+            feats["_thumb"] = _frame_thumb(prev_gray)
+            frames.append(feats)
     tick("frames")
     if not frames:
         if binding is not None:
@@ -1599,7 +1827,9 @@ def _analyze(
         anchor_times = prior_anchors
         if anchor_times:
             step("ocr", 0.60, f"沿用上次画面锚点 · {len(anchor_times)} 帧")
-        attach_ocr(frames, max_frames=ocr_budget, progress=_ocr_progress, times=anchor_times or None, ocr_fn=_ocr_boxes, ocr_config_path=local_ocr_config)
+        with heavy(0.60):
+            step("ocr", 0.60, "Reading on-screen text.")
+            attach_ocr(frames, max_frames=ocr_budget, progress=_ocr_progress, times=anchor_times or None, ocr_fn=_ocr_boxes, ocr_config_path=local_ocr_config)
         if not ocr_ok:
             warnings.append(_warn("OCR_UNAVAILABLE", "未安装 OCR，画面文字不可用。", remedy="pip install \"video2agent[ocr]\""))
         ocr_tracks = build_ocr_tracks(frames)
@@ -1650,6 +1880,8 @@ def _analyze(
         "caption_tracks": caption_tracks,
         "caption_check": caption_check,
     })
+    if hardsub_metrics is not None:
+        metrics["hardsub_ocr"] = hardsub_metrics
     metrics["total_s"] = round(time.perf_counter() - analysis_start, 3)
     step("indexing", 0.84, "写入索引")
     with Database(cfg.db_path) as db, db.conn:
@@ -1666,6 +1898,8 @@ def _analyze(
         meta["analysis_metrics"] = metrics
         meta["media_state"] = "ready"
         meta.pop("media_index_pending", None)
+        if segments:
+            meta.pop("speech_setup_needed", None)
         if analysis_run:
             meta["analysis_run"] = analysis_run
         db.upsert_video({**video_row, "status": "ready", "language": lang,
@@ -1687,8 +1921,9 @@ def _analyze(
     return result
 
 
-def ensure_media_ready(cfg: Config, video_id: str, *, need_index: bool = False) -> dict[str, Any]:
-    """Materialize a deferred record without blocking readers of its committed captions."""
+def ensure_media_ready(cfg: Config, video_id: str, *, need_index: bool = False,
+                       prefer_direct_frames: bool = False) -> dict[str, Any]:
+    """Materialize a deferred record without blocking readers of its committed data."""
     def read_video() -> dict[str, Any]:
         with Database(cfg.db_path) as db:
             video = db.get_video(video_id)
@@ -1696,22 +1931,25 @@ def ensure_media_ready(cfg: Config, video_id: str, *, need_index: bool = False) 
             raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}", "Run video2agent list.")
         return video
 
+    def needs_index(video: dict[str, Any]) -> bool:
+        return need_index and not (prefer_direct_frames and video["meta"].get("speech_setup_needed"))
+
     def needs_upgrade(video: dict[str, Any]) -> bool:
         state = media_state(video)
         return video["status"] == "ready" and (
             state == "deferred"
-            or (video["meta"].get("media_index_pending") and (need_index or state != "ready"))
+            or (video["meta"].get("media_index_pending") and (needs_index(video) or state != "ready"))
             or (state == "released" and video["source_kind"] == "url")
         )
 
     video = read_video()
     if not needs_upgrade(video):
         return video
-    with _media_lock(cfg, video_id):
+    with wait_for_claim(media_lock_path(cfg.home, video_id), check=lambda: None, waiting=lambda: None):
         video = read_video()
         if needs_upgrade(video):
             if media_state(video) == "deferred" or video["meta"].get("media_index_pending"):
-                _analyze(cfg, video["source_uri"], binding=video, need_index=need_index)
+                _analyze(cfg, video["source_uri"], binding=video, need_index=needs_index(video))
             else:
                 # Previously released media must match the historical source hash.
                 _analyze(cfg, video["source_uri"], restore_from=video)
@@ -1906,7 +2144,8 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
     # Never build chapter titles from a caption track we just declared invalid.
     # Keep scene/OCR/timecode titles instead of leaking "手机镜头膜" into an
     # attention lecture's overview.
-    chapters = _chapters(scenes, [] if stored_caption_bad else segments, ocr_all)
+    meta = video.get("meta") or {}
+    chapters = meta.get("chapters") or _chapters(scenes, [] if stored_caption_bad else segments, ocr_all)
     preview_lines: list[str] = []
     preview_chars = 0
     preview_next: int | None = None
@@ -1984,6 +2223,7 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
         "frames": frames_present,
         "media": has_local_media(video),
         "media_deferred": state == "deferred",
+        "visual_on_demand": state == "deferred" or has_local_media(video),
         "visual_ready": bool(frames_present and scenes and visual),
         # Media was reclaimed by the cache policy; the text index is still here.
         "media_released": bool(video.get("media_released_at")),
@@ -1992,7 +2232,6 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
         visual_warning = True
     else:
         visual_warning = False
-    meta = video.get("meta") or {}
     declared_duration_ms = int(round(float(meta.get("duration") or 0) * 1000)) or None
     warnings = list(video.get("warnings") or [])
     if stored_caption_bad:
@@ -2076,6 +2315,8 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
         # already carries them. Keeping them out forced every cover through a
         # separate resolve call and left the row saying "视频".
         "uploader": meta.get("uploader") or meta.get("channel"),
+        "description": str(meta.get("description") or "")[:500],
+        **{key: meta[key] for key in ("comments", "danmaku") if key in meta},
         "cover_url": meta.get("thumbnail") or meta.get("cover_url"),
         "source": {"kind": video.get("source_kind"), "uri": video.get("source_uri"), "platform": video.get("platform")},
         "duration_ms": video.get("duration_ms"),
@@ -2090,6 +2331,7 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
         "media_state": state,
         "counts": counts,
         "chapters": chapters,
+        "transcript_source": metrics.get("transcript_source"),
         "transcript_preview": "\n".join(preview_lines),
         "transcript_preview_chars": preview_chars,
         "transcript_preview_truncated": preview_next is not None,
@@ -4163,7 +4405,7 @@ def evidence(cfg: Config, *, video_id: str, at_ms: int | None = None, start_ms: 
              end_ms: int | None = None, evidence_id: str | None = None, image_budget: int = 2,
              detail: str = "read", ocr_tiles: bool = False) -> dict[str, Any]:
     if image_budget > 0 and not evidence_id:
-        ensure_media_ready(cfg, video_id, need_index=True)
+        ensure_media_ready(cfg, video_id, need_index=True, prefer_direct_frames=at_ms is not None)
     with Database(cfg.db_path) as db:
         # Read the source and its index from one committed generation.
         db.conn.execute("BEGIN")
@@ -4854,7 +5096,7 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             "--windows 需要同时给 --start 和 --end",
             "例如 frames ID --start 00:04:00 --end 00:09:00 --windows 6。",
         )
-    ensure_media_ready(cfg, video_id, need_index=True)
+    ensure_media_ready(cfg, video_id, need_index=True, prefer_direct_frames=True)
     with Database(cfg.db_path) as db:
         video = db.get_video(video_id)
         if not video:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 (2026-12-09)
+
+- **Built-in burned-in subtitle reading with multilingual support.** Video2Agent can now read subtitles burned directly into the video picture—on silent clips, before speech recognition is set up, or whenever you prefer reading on-screen subtitles first—with automatic fallback to speech recognition and on-demand packs for Traditional Chinese, Japanese, Korean, Latin-script, and Cyrillic languages.
+- **Uncaptioned video priority toggle in Settings.** Choose between *Speech recognition first (on-screen subtitles as backup)* and *On-screen subtitles first (speech recognition as backup)* in both the local Settings page and DSH plugin Settings, with accurate live progress status (`正在读取画面字幕`) and clear transcript source reporting.
+- **Faster Douyin downloads and reliable YouTube caption/media handling.** Uses 720p video when available on Douyin to reduce download time and improves YouTube playback and caption reliability.
+- **Non-blocking queues and faster cloud speech recognition.** Captioned videos can finish while a longer video is still being analyzed, the queue shows when a request is waiting for the same video, and cloud speech recognition transcribes long recordings faster and recovers from temporary service interruptions.
+- **Captions first, graceful fallback.** Video2Agent uses available caption tracks first; when no transcript can be extracted, it still returns video details and inspects frames on demand.
+
 ## 0.5.1 (2026-12-03)
 
 - **Restrained update notifications and one-step upgrades for MCP users.** Checks for new releases quietly in the background (cached for 24 hours), mentions an available update at most once per version after answering your question, supports consent-gated upgrades from MCP (`video_settings(action="upgrade")`) and the local Settings page, and shows a copyable refresh command for temporary `uvx` sessions.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video2agent"
-version = "0.5.1"
+version = "0.6.0"
 description = "Local-first MCP server & CLI for AI agents to search YouTube, Bilibili, Douyin, and local videos with timecoded frame evidence."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,12 +13,16 @@ authors = [{ name = "Video2Agent contributors" }]
 keywords = ["video", "agent", "mcp", "youtube", "asr", "ocr", "bilibili", "douyin", "favorites", "timestamps", "retrieval", "search", "dsh"]
 dependencies = [
   "numpy>=1.26",
+  # Lightweight built-in subtitle recognition on Windows/Linux (~16 MB wheel).
+  # No OpenCV or RapidOCR required. macOS uses built-in Vision.
+  "onnxruntime>=1.20; sys_platform != 'darwin'",
   "Pillow>=10.0",
   "PyYAML>=6.0",
   "segno>=1.6",
   # yt-dlp 2026.10.26 addresses the vulnerable executables; 2026.10.21 and older
-  # are called out in its own release notes (MITM / certifi).
-  "yt-dlp>=2026.10.26",
+  # are called out in its own release notes (MITM / certifi). The [default]
+  # extra pulls yt-dlp's pinned yt-dlp-ejs solver needed for YouTube JS challenges.
+  "yt-dlp[default]>=2026.10.26",
   "requests>=2.31",
   # certifi < 2026.10.18 ships compromised emSign intermediate CAs in its trust
   # store (GHSA-6q48-6c7w-9gw2, critical). yt-dlp's own floor is 2026.10.19.

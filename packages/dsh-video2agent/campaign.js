@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-export function createCampaignManager({ home, startShortlistJobs, readJobSidecar }) {
+export function createCampaignManager({ home, startShortlistJobs, readJobSidecar, readJob }) {
   const inFlight = new Map()
   const dir = () => path.join(home(), 'campaigns')
   const file = (id) => path.join(dir(), String(id) + '.json')
@@ -52,7 +52,7 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
     }
   }
   function failPending(campaign, code, message) {
-    for (const item of campaign.items.filter((item) => item.state === 'queued')) {
+    for (const item of campaign.items.filter((item) => item.state === 'queued' && !item.job_id)) {
       item.state = 'failed'
       item.error_code = code
       item.error_message = message
@@ -61,7 +61,7 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
     campaign.error_message = message
   }
   async function startWave(campaign) {
-    const wave = campaign.items.filter((x) => x.state === 'queued').slice(0, Math.max(1, campaign.process_limit))
+    const wave = campaign.items.filter((x) => x.state === 'queued' && !x.job_id).slice(0, Math.max(1, campaign.process_limit))
     if (!wave.length) {
       campaign.status = campaign.items.some((x) => x.state === 'running' || x.state === 'queued') ? 'running' : 'complete'
       campaign.updated_at = new Date().toISOString()
@@ -97,7 +97,7 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
       const failed = failedByVideo.get(String(item.video_id || ''))
       if (job) {
         item.job_id = job.job_id
-        item.state = 'running'
+        item.state = job.state === 'queued' ? 'queued' : 'running'
       } else if (failed) {
         item.state = 'failed'
         item.job_id = null
@@ -121,16 +121,23 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
     // correct it. An aborted (failed) campaign is otherwise terminal.
     const hasRevivable = campaign.aborted !== true && (campaign.items || []).some(
       (x) => x && x.state === 'failed' && x.error_code === 'E_WORKER_LOST' && x.revived !== true)
-    if (!hasRevivable && (campaign.status === 'complete' || campaign.status === 'failed')) return campaign
+    if (campaign.aborted || (!hasRevivable && (campaign.status === 'complete' || campaign.status === 'failed'))) return campaign
     let changed = false
+    const fallback = new Map()
+    await Promise.all(campaign.items.map(async (item) => {
+      if (!item.job_id || !['running', 'queued'].includes(item.state) || !readJob || readJobSidecar(item.job_id)) return
+      try { fallback.set(item.job_id, await readJob(item.job_id)) } catch {}
+    }))
+    if (read(id)?.aborted) return read(id)
     for (const item of campaign.items) {
       // A row we already gave up on may still be alive: re-check it so a late
       // ready sidecar can correct a false E_WORKER_LOST.
       const revivable = item.state === 'failed' && item.error_code === 'E_WORKER_LOST'
         && item.revived !== true
       if (!item.job_id || !(revivable || ['running', 'queued'].includes(item.state))) continue
-      const job = readJobSidecar(item.job_id)
+      const job = readJobSidecar(item.job_id) || fallback.get(item.job_id)
       if (!job) {
+        if (fallback.has(item.job_id) && fallback.get(item.job_id) === undefined) continue
         // A missing sidecar used to be retried forever: a crashed worker kept
         // the wave "running" and the next wave never started. A row we already
         // marked failed is not counted again (the count would grow unbounded).
@@ -166,18 +173,22 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
           if (revivable) item.revived = true
           changed = true
         }
-      } else if (revivable && normalized === 'running') {
+      } else if (revivable && ['running', 'queued'].includes(normalized)) {
         // One revival per row: otherwise a permanently dead sidecar would keep
         // the campaign "running" forever.
-        item.state = 'running'
+        item.state = normalized
         item.error_message = undefined
         item.error_code = undefined
         item.revived = true
         campaign.status = 'running'
         changed = true
+      } else if (['running', 'queued'].includes(normalized) && item.state !== normalized) {
+        item.state = normalized
+        changed = true
       }
     }
-    if (allowStart && !campaign.items.some((x) => x.state === 'running') && campaign.items.some((x) => x.state === 'queued')) {
+    const active = campaign.items.some((x) => x.job_id && ['running', 'queued'].includes(x.state))
+    if (allowStart && !active && campaign.items.some((x) => x.state === 'queued' && !x.job_id)) {
       return startWave(campaign)
     }
     if (!campaign.items.some((x) => ['running', 'queued'].includes(x.state))) {
