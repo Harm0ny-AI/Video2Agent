@@ -53,7 +53,7 @@ video2agent = "video2agent.cli:main"
 v2a = "video2agent.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/video2agent"]
+packages = ["src/video2agent", "src/yt_dlp_plugins"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/video2agent" = "video2agent/skills/video2agent"
@@ -76,6 +76,7 @@ ignore = ["E501"]
 # documentation images or the npm package.
 include = [
   "src/video2agent",
+  "src/yt_dlp_plugins",
   "skills/video2agent",
   "skills/video2agent-mcp",
   "tests",
