@@ -1065,9 +1065,8 @@ def _analyze(
     # transcript=true, then search said "engine" was absent and transcript
     # 0-20s said "no speech". A partial caption is a searchable clue, not a
     # complete transcript; fall through to ASR instead of claiming completeness.
-    if segments and duration and binding is None:
-        covered = sum(max(0, int(s.get("end_ms") or 0) - int(s.get("start_ms") or 0)) for s in segments)
-        coverage = covered / duration
+    if segments and duration > 0 and binding is None:
+        coverage = _caption_coverage(segments, duration)
         if coverage < 0.35:
             warnings.append(_warn(
                 "TRANSCRIPT_PARTIAL",
@@ -2183,12 +2182,9 @@ def overview(cfg: Config, video_id: str) -> dict[str, Any]:
     # Coverage, not presence: a transcript covering the first 2% of an 18-minute video
     # is not "transcript available" (measured: zero warnings for exactly that case).
     media_ms = int(video.get("duration_ms") or 0)
-    covered_ms = 0
-    for seg in coverage_segments:
-        start = max(0, int(seg.get("start_ms") or 0))
-        end = int(seg.get("end_ms") or start)
-        covered_ms += max(0, end - start)
-    transcript_coverage = round(min(1.0, covered_ms / media_ms), 3) if media_ms else None
+    transcript_coverage = (
+        round(_caption_coverage(coverage_segments, media_ms), 3) if media_ms > 0 else None
+    )
     frames_present = any(Path(str(f.get("path") or "")).exists() for f in frame_heads) if frame_heads else counts["frames"] > 0
     metrics = dict((video.get("meta") or {}).get("analysis_metrics") or {})
     ocr_read_frames = int(ocr_status_counts.get("ok", 0)) + int(ocr_status_counts.get("empty", 0))
