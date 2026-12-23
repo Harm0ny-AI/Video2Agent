@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.3 (2026-12-24)
+
+### More reliable subtitles for videos with sparse dialogue
+
+- Overlapping subtitles now count once, and time beyond the end of the video no longer inflates coverage. Thanks to [@Binfufu](https://github.com/Binfufu) for the fix and regression tests in [#6](https://github.com/Harm0ny-AI/Video2Agent/pull/6).
+- When subtitles cover less than 35% of a video, Video2Agent still looks for a better transcript. If no replacement is available, it can now keep usable subtitle fragments searchable and flag them as partial. This helps with silent clips, recordings where no speech was detected, and automatic imports before speech recognition is set up.
+- Reading a gap in the transcript now reports missing text without assuming the video was silent.
+
 ## 0.8.2 (2026-12-22)
 
 ### Open a recording and go straight to the action

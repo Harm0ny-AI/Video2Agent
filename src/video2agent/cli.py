@@ -1493,7 +1493,9 @@ def read_transcript(
         start_ms, end_ms = fitted["start_ms"], fitted["end_ms"]
         _require_in_range(video, start_ms=start_ms, end_ms=end_ms)
         segs = db.get_segments(video_id, start_ms, end_ms, limit=10000)
-    warnings = [*(video.get("warnings") or []), CAPTION_READY_WARNING] if caption_pending else []
+    stored_warnings = video.get("warnings") or []
+    warnings = ([*stored_warnings, CAPTION_READY_WARNING] if caption_pending else
+                [w for w in stored_warnings if w.get("code") == "PARTIAL_CAPTIONS_RETAINED"])
     if fitted["unit_fixed"]:
         warnings.append({
             "code": "TIME_UNIT_FIXED",
@@ -1510,12 +1512,11 @@ def read_transcript(
             "remedy": None,
         })
     if start_ms is not None and not segs:
-        media_end = int(video.get("duration_ms") or 0)
         warnings.append({
             "code": "TRANSCRIPT_EMPTY_RANGE",
-            "message": f"{format_timecode(start_ms)} 之后没有语音内容（媒体到 {format_timecode(media_end)}）",
+            "message": "所选时段没有可用的字幕或转写，无法据此判断是否有人说话。",
             "severity": "info",
-            "remedy": "换一个范围内的起点，或确认该段是无声/纯画面。",
+            "remedy": "可扩大时间范围或回看原片。",
         })
     analysis_metrics = (video.get("meta") or {}).get("analysis_metrics") or {}
     transcript_source = (

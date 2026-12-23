@@ -124,8 +124,7 @@ jobs:
   # under .promo/upgrade-smoke-*.
   macos-upgrade:
     name: macOS upgrade smoke (real 0.3.3 -> candidate)
-    # Keep the three upgrade paths on a standard Intel Mac while hosted Arm runners are capacity constrained.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

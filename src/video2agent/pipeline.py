@@ -1060,20 +1060,20 @@ def _analyze(
                 except (Video2AgentError, OSError, ValueError):
                     continue
 
-    # A sidecar with only a handful of cues is not a transcript. The ToS SRT
-    # covered 14 cues / 31s of a 180s film (17%): it was accepted with
-    # transcript=true, then search said "engine" was absent and transcript
-    # 0-20s said "no speech". A partial caption is a searchable clue, not a
-    # complete transcript; fall through to ASR instead of claiming completeness.
+    # Sparse subtitles may be all the dialogue or just a fragment. Try other
+    # sources first, keeping the parsed cues only as a last resort. Prefetched
+    # platform tracks still require their normal identity/audio verification.
+    partial_cues = None
     if segments and duration > 0 and binding is None:
         coverage = _caption_coverage(segments, duration)
         if coverage < 0.35:
             warnings.append(_warn(
                 "TRANSCRIPT_PARTIAL",
-                f"字幕只覆盖约 {coverage:.0%} 的时长（{len(segments)} 段），不足以当作完整转写；改用语音识别。",
+                f"原字幕覆盖约 {coverage:.0%} 的时长（{len(segments)} 段），将尝试获取更完整的内容。",
                 severity="warning",
-                remedy="保留字幕作为线索，但用 ASR 生成完整转写；若确实没有语音，可忽略此提示。",
             ))
+            if prefetched_track is None:
+                partial_cues = segments
             segments = []
 
     # 1b) Bilibili CC. Uploader-verified subtitles beat local ASR by a wide
@@ -1580,7 +1580,7 @@ def _analyze(
                 ASR_SETTINGS_HINT,
             )
     elif not index_only and not has_audio and transcript_source != "hardsub_ocr":
-        warnings.append(_warn("NO_AUDIO", "视频没有音轨，只做画面分析。", severity="info", remedy="如需语音，提供带音轨的视频或字幕。"))
+        warnings.append(_warn("NO_AUDIO", "视频没有音轨，无法识别语音。", severity="info", remedy="如需语音，提供带音轨的视频或字幕。"))
     if hardsubs_after_asr and not segments:
         read_hardsubs()
     blocked = _asr_blocked_error(has_audio=has_audio, segments=segments, failure=asr_failure)
@@ -1591,6 +1591,22 @@ def _analyze(
         # ready + an empty transcript is the fake success this tool must not do:
         # the caller gets ok:false and a command it can actually run.
         raise blocked
+    if not segments and partial_cues:
+        # Never resurrect an overrun, a title mismatch or a similarly named
+        # sibling file picked up by find_sidecar's broad prefix fallback.
+        meta = resolved.get("meta") or {}
+        stem = Path(resolved["path"]).stem
+        matches_file = (caption_source_path is None or from_resolved_subs
+                        or caption_source_path.stem in {stem, stem + ".zh", stem + ".en"})
+        if (matches_file and all(0 <= s["start_ms"] < s["end_ms"] <= duration for s in partial_cues)
+                and not caption_content_mismatch(partial_cues, resolved.get("title"), meta.get("description"), meta.get("tags"))):
+            segments = partial_cues
+            transcript_source = "caption"
+            caption_track = caption_check = None
+            warnings.append(_warn(
+                "PARTIAL_CAPTIONS_RETAINED",
+                f"仅保留原字幕覆盖的片段（约 {coverage:.0%}）。没有字幕的地方仍可能有人说话。",
+            ))
     if not segments:
         transcript_source = None
         # A video with no audio track cannot be transcribed. Telling the user
@@ -1670,7 +1686,9 @@ def _analyze(
     if not need_index or deferred_visuals or (media == "auto" and profile != "source_only"):
         cancel()
         meta = {**(resolved.get("meta") or {}), "media_state": "ready", "media_index_pending": True}
-        meta["speech_setup_needed"] = bool(not segments and (missing_setup or (binding and binding["meta"].get("speech_setup_needed"))))
+        # Indexing frames does not complete a previously deferred speech pass.
+        meta["speech_setup_needed"] = bool(missing_setup or ((index_only or not segments)
+                                             and binding and binding["meta"].get("speech_setup_needed")))
         meta["analysis_metrics"] = {
             **prior_metrics, "profile": profile, "ocr_budget": 0,
             "transcript_source": transcript_source or "none", "asr": asr_info,
@@ -1899,7 +1917,7 @@ def _analyze(
         meta["analysis_metrics"] = metrics
         meta["media_state"] = "ready"
         meta.pop("media_index_pending", None)
-        if segments:
+        if segments and not index_only:
             meta.pop("speech_setup_needed", None)
         if analysis_run:
             meta["analysis_run"] = analysis_run
