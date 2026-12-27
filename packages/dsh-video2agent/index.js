@@ -1402,8 +1402,27 @@ function validFrameCheck(check) {
     && answers.every(answer => fits(answer, 64) && answer.trim()))
 }
 
+function hasOrder(args) {
+  return args.followed_by !== undefined || args.max_gap_ms !== undefined
+}
+
 function commandArgs(args) {
   const command = String(args.command || '')
+  if (hasOrder(args)) {
+    const { followed_by, max_gap_ms, ...route } = args
+    const library = command === 'find' && args.scope === 'library'
+    const single = command === 'read' && [undefined, 'transcript', 'library'].includes(args.scope) && filterText(args.video_id)
+    if ((!library && !single) || !filterText(args.query) || !filterText(followed_by)
+      || !Number.isSafeInteger(max_gap_ms) || max_gap_ms < 0
+      || ['queries', 'compare_video_ids', 'creator', 'url', 'after', 'before', 'aspects'].some(k => args[k] !== undefined)
+      || ['start', 'end'].some(k => args[k] === '' || args[k] === null)) return null
+    // Use the normal library filters, but never deduplicate the two endpoints.
+    if (single) route.scope = 'library'
+    const argv = commandArgs(route)
+    if (argv?.[0] !== 'search') return null
+    if (!argv.includes('--compact')) argv.push('--compact')
+    return [...argv, '--followed-by', followed_by.trim(), '--max-gap-ms', String(max_gap_ms)]
+  }
   if (args.checks !== undefined) {
     if (command !== 'frames' || !args.video_id || badPositional(args.video_id)
       || !Array.isArray(args.checks) || !args.checks.length || args.checks.length > 32
@@ -5922,6 +5941,8 @@ function guardWrite(req, res) {
         saved: { type: 'boolean', description: 'creator: saved list only, offline.' },
         sort: { type: 'string', enum: ['default', 'recent', 'views'], description: 'creator ordering.' },
         query: { type: 'string', description: 'find: keyword. read with video_id: search within this video.' },
+        followed_by: { type: 'string', description: 'Library find or read: second phrase in same video/source. Use query and max_gap_ms, no queries.' },
+        max_gap_ms: { type: 'number', description: 'With followed_by: integer ms from first cue end to second start, 0 to this value.' },
         queries: {
           type: 'array',
           items: { type: 'string' },
@@ -6055,6 +6076,13 @@ function guardWrite(req, res) {
     },
     execute: async function executeVideoTool(args, exec) {
       const sessionId = String(exec?.agent?.session?.id || '')
+      // Validate before the admin/ingest short circuits. Never turn an ordered
+      // lookup into an online search, a plain transcript or a write.
+      const ordered = hasOrder(args) ? commandArgs(args) : undefined
+      if (ordered === null) {
+        const error = { code: 'E_ARGS', message: '顺序检索用 find(scope="library") 或 read(video_id)，提供 query、followed_by 和非负整数 max_gap_ms，不加 queries。' }
+        return { ok: false, text: JSON.stringify({ ok: false, error }), error }
+      }
       // Every tool path (including shortlist/campaign starts) waits for the one
       // startup engine probe/update. While it runs, no old CLI is spawned.
       await waitForEngineReady()
@@ -6082,7 +6110,7 @@ function guardWrite(req, res) {
         && (args.at === undefined || args.at === null || args.at === '')) {
         args = { ...args, at: args.timestamp }
       }
-      const argv = commandArgs(args)
+      const argv = ordered ?? commandArgs(args)
       // The model-facing verbs (find/outline/read/admin) map onto different CLI
       // commands. Everything below this point — discovery handoff, the activity
       // line, image attachment and path redaction — is keyed on the command the

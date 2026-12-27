@@ -567,6 +567,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "query": {"type": "string", "description": "Primary search query."},
                     "queries": {"type": "array", "items": {"type": "string"}, "description": "Additional query variants."},
+                    "followed_by": {"type": "string", "maxLength": 256,
+                                    "description": "Second phrase in a later cue of the same video/source. Use max_gap_ms, not queries."},
+                    "max_gap_ms": {"type": "integer", "minimum": 0, "maximum": 2**53-1,
+                                   "description": "With followed_by: inclusive gap from query cue end to second cue start (ms)."},
                     "video_id": {"type": "string", "description": "Scope search to one video id/BV/URL."},
                     "video_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 30,
                                   "description": "Restrict passages to these indexed IDs, BVs or URLs."},
@@ -1418,12 +1422,15 @@ class McpServer:
         queries = args.get("queries")
         if queries is not None and not isinstance(queries, list):
             raise Video2AgentError("E_ARGS", "queries must be an array of strings")
-        cross = any(k in args for k in ("video_ids", "per_video", "uploader"))
+        ordered = "followed_by" in args or "max_gap_ms" in args
+        if ordered and "queries" in args:
+            raise Video2AgentError("E_ARGS", "Use query with followed_by and max_gap_ms, without queries.")
+        cross = ordered or any(k in args for k in ("video_ids", "per_video", "uploader"))
         if "video_ids" in args and ("video_id" in args or not isinstance(args["video_ids"], list)):
             raise Video2AgentError("E_ARGS", "请用 video_id 指定一条视频，或用 video_ids 数组指定多条。")
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
-        limit = _int_arg(args, "limit", 8, low=1, high=30)
+        limit = args.get("limit", 8) if ordered else _int_arg(args, "limit", 8, low=1, high=30)
         modalities_raw = args.get("modalities")
         modalities = None
         if modalities_raw is not None:
@@ -1440,6 +1447,7 @@ class McpServer:
                 collection=_require_str(args, "collection") if "collection" in args else None,
                 uploader=_require_str(args, "uploader") if "uploader" in args else None,
                 limit=limit, start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+                followed_by=_require_str(args, "followed_by") if ordered else None, max_gap_ms=args.get("max_gap_ms"),
             )
             return _tool_ok(_redact_payload(result))
         vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id")) if "video_id" in args else None
