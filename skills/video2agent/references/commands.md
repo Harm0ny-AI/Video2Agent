@@ -29,6 +29,15 @@ verbs onto them, so a script can use either.
 
 ## Flags worth remembering
 
+- Ordered search: `video2agent search "price cut" --followed-by stock --max-gap-ms 30000 --json`.
+  In `find(scope:"library")` or `read(video_id)` use `query`, `followed_by` and `max_gap_ms`
+  instead of variants. Both phrases need indexed tokens. Match normalized phrases in separate,
+  positive-duration cues fully inside the range, never in titles or expanded context. Within one
+  video and source (including OCR), each second cue uses the last matching first cue to finish
+  before or at its start. `0 <= gap_ms <= max_gap_ms`; timestamps are cue-level, not word-level.
+  The hit describes the first cue; `followed_by` holds the second quote and timestamps. Compare
+  both. `per_video` and `limit` count pairs, preferring shorter gaps and one hit per video before
+  repeats. Check `total_pairs` and `truncated`; a miss covers indexed text only.
 - `at`/`start`/`end`: a bare number is **seconds**; `1234ms` or `HH:MM:SS.mmm`
   is milliseconds. A time at/past the media end is `E_OUT_OF_RANGE`.
 - `frames` dense windows are capped at 5 s; `windows:N` needs both edges.

@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import re
+from bisect import insort
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from datetime import date
+from heapq import nsmallest
+from itertools import groupby
+from operator import itemgetter
+from sqlite3 import Row as SqlRow
 from typing import Any
 
 from .config import Config
@@ -310,10 +316,129 @@ def _select(db: Database, hits: list[Row], queries: list[str], limit: int, per_v
     return result
 
 
+def _phrase(term: str) -> re.Pattern[str]:
+    # FTS may recall plurals or just one word. Verify the whole normalized
+    # phrase, including ASCII word and decimal boundaries, in this cue alone.
+    left = r"(?<!\w)" if re.match(r"\w", term[0], re.ASCII) else ""
+    right = r"(?!\w)" if re.match(r"\w", term[-1], re.ASCII) else ""
+    if term[0].isdigit():
+        left += r"(?<!\d[.,])"
+    if term[-1].isdigit():
+        right += r"(?![.,]\d)"
+    return re.compile(left + re.escape(term) + right, re.ASCII)
+
+
+def _ordered_pairs(db: Database, terms: list[str], scope: str, args: list[str], types: set[str],
+                   sources: list[str], start: int | None, end: int | None,
+                   max_gap: int) -> Iterator[tuple[SqlRow, SqlRow]]:
+    # FTS5 NEAR measures tokens in one row, not milliseconds across cues. Use
+    # FTS only for recall, before the ordinary ranking/context/row caps.
+    arms, params, patterns = [], [], []
+    for side, (term, edge) in enumerate(zip(terms, ("end_ms", "start_ms"))):
+        expr = fts_match_query(term)
+        if not expr:
+            raise Video2AgentError("E_ARGS", "顺序检索需要两个可索引的关键词。")
+        patterns.append(_phrase(term))
+        for ocr in (False, True):
+            if not types.intersection(_OCR if ocr else _TRANSCRIPT):
+                continue
+            fts, table, key = ("ocr_fts", "ocr_tracks", "track_id") if ocr else ("segment_fts", "segments", "segment_id")
+            src = "'ocr_track'" if ocr else "s.source"
+            sql = (f"SELECT s.video_id AS vid,{int(ocr)} AS screen,{src} AS source,s.{edge} AS edge,{side} AS side,"
+                   f"s.id AS id,s.start_ms,s.end_ms,s.text,s.confidence FROM {fts} "
+                   f"JOIN {table} s ON s.id={fts}.{key} AND s.video_id={fts}.video_id JOIN videos v ON v.id=s.video_id "
+                   f"WHERE {fts} MATCH ? AND {scope} AND s.start_ms>=? AND s.end_ms>s.start_ms")
+            params.extend([expr, *args, max(0, start or 0)])
+            if end is not None:
+                sql += " AND s.end_ms<=?"
+                params.append(end)
+            if sources and not ocr:
+                sql += " AND s.source IN (" + ",".join("?" * len(sources)) + ")"
+                params.extend(sources)
+            arms.append(sql)
+
+    # Backward as-of join by video and source. Ends precede starts on ties;
+    # positive durations rule out self-pairs. One predecessor, no A x B join.
+    events = db.conn.execute(" UNION ALL ".join(arms) + " ORDER BY vid,screen,source,edge,side,id", params)
+    for _, rows in groupby(events, itemgetter("vid", "screen", "source")):
+        first = None
+        for row in rows:
+            if row["side"] and (first is None or row["start_ms"] - first["end_ms"] > max_gap):
+                continue
+            if not patterns[row["side"]].search(to_simplified(normalize_text(row["text"])).lower()):
+                continue
+            if row["side"] == 0:
+                first = row
+            else:
+                yield first, row
+
+
+def _cue(row: SqlRow, term: str, uri: str) -> Row:
+    from .pipeline import _ocr_reliable
+
+    start, end = row["start_ms"], row["end_ms"]
+    text = row["text"]
+    if len(text) > 300:
+        text = normalize_text(text)
+        hit = _phrase(term).search(to_simplified(text).lower())
+        begin = max(0, min(hit.start()-72, len(text)-300), hit.end()-300)
+        stop = begin+300
+        text = ("…" if begin else "") + text[begin:stop] + ("…" if stop < len(text) else "")
+    cue = dict(start_ms=start, end_ms=end, timecode=format_timecode(start), end_timecode=format_timecode(end),
+               snippet=text)
+    if link := _jump(uri, start):
+        cue["url"] = link
+    if row["screen"]:
+        cue.update(confidence=row["confidence"], ocr_reliable=_ocr_reliable(row["confidence"]))
+    return cue
+
+
+def _select_ordered(db: Database, pairs: Iterator[tuple[SqlRow, SqlRow]], terms: list[str],
+                    limit: int, per_video: int, skipped: list[str], warnings: list[Row]) -> tuple[list[Row], int]:
+    from .pipeline import _stored_caption_mismatch
+
+    total = 0
+    selected = []
+    for vid, group in groupby(pairs, lambda pair: pair[0]["vid"]):
+        video = db.get_video(vid)
+        notes: list[Row] = []
+        mismatch = None
+        best = []
+        for first, second in group:
+            if first["source"] == "caption":
+                if mismatch is None:
+                    mismatch = _stored_caption_mismatch(db, video, warnings=notes)
+                    if mismatch:
+                        skipped.append(vid)
+                if mismatch:
+                    continue
+            total += 1
+            key = (second["start_ms"] - first["end_ms"], second["start_ms"], first["start_ms"])
+            # per_video <= 5, so this sorted buffer stays small even on long videos.
+            insort(best, (key, first, second), key=itemgetter(0))
+            if len(best) > per_video:
+                best.pop()
+
+        # Prefer the tightest pair per video before spending slots on repeats.
+        for rank, (key, first, second) in enumerate(best):
+            uri = video.get("source_uri") if video.get("source_kind") == "url" else ""
+            item = _cue(first, terms[0], uri or "")
+            item.update(video_id=vid, title=video.get("title") or "", source=first["source"],
+                        gap_ms=key[0], followed_by=_cue(second, terms[1], uri or ""))
+            selected.append(((rank, key, vid), item, notes if first["source"] == "caption" else []))
+        selected = nsmallest(limit, selected, key=itemgetter(0))
+    for _, item, notes in selected:
+        if notes:
+            item["possible_translation"] = True
+            warnings.extend(w for w in notes if w not in warnings)
+    return [item for _, item, _ in selected], total
+
+
 def search_sources(cfg: Config, queries: list[str], *, video_ids: list[str] | None = None,
                    per_video: int = 2, collection: str | None = None, uploader: str | None = None,
                    start_ms: int | None = None, end_ms: int | None = None, limit: int = 8,
-                   modalities: list[str] | None = None) -> Row:
+                   modalities: list[str] | None = None, followed_by: str | None = None,
+                   max_gap_ms: int | None = None) -> Row:
     """Search indexed speech and OCR. Never enqueue work or treat a title as spoken evidence."""
     from .pipeline import SEARCH_TARGET_LIMIT, SYNONYMS
 
@@ -323,14 +448,22 @@ def search_sources(cfg: Config, queries: list[str], *, video_ids: list[str] | No
         raise Video2AgentError("E_ARGS", "开始时间晚于结束时间。")
     if not queries or any(not isinstance(q, str) or not q.strip() or len(q) > 256 for q in queries):
         raise Video2AgentError("E_ARGS", "请提供有效关键词，每条不超过 256 个字符。")
-    unique = list(dict.fromkeys(q.strip() for q in queries))
+    ordered = followed_by is not None or max_gap_ms is not None
+    if ordered:
+        if (len(queries) != 1 or not isinstance(followed_by, str) or not followed_by.strip() or len(followed_by) > 256
+                or type(max_gap_ms) is not int or not 0 <= max_gap_ms < 2**53):
+            raise Video2AgentError("E_ARGS", "顺序检索请提供一个 query、followed_by 和非负整数 max_gap_ms，不加 queries。")
+        unique = [queries[0].strip(), followed_by.strip()]  # Repeated terms need two different cues too.
+    else:
+        unique = list(dict.fromkeys(q.strip() for q in queries))
     if any(leading_timecode(q)[0] is not None for q in unique[:8]):
         raise Video2AgentError("E_ARGS", "请用开始和结束时间限定范围，检索词只填写要查找的内容。")
     terms = [to_simplified(normalize_text(q)).lower() for q in unique[:8]]
-    parts = dict.fromkeys(x for q in terms for w in _SPLIT.split(q) for x in fts_match_query(w).split(" OR ") if x)
-    if len(parts) > 384:
-        raise Video2AgentError("E_ARGS", "关键词过长，请缩短或分批查询。")
-    expr = " OR ".join(parts)
+    if not ordered:
+        parts = dict.fromkeys(x for q in terms for w in _SPLIT.split(q) for x in fts_match_query(w).split(" OR ") if x)
+        if len(parts) > 384:
+            raise Video2AgentError("E_ARGS", "关键词过长，请缩短或分批查询。")
+        expr = " OR ".join(parts)
     types = set(modalities) if modalities is not None else {"transcript", "ocr"}
     if not types or types - _TRANSCRIPT - _OCR:
         raise Video2AgentError("E_ARGS", "跨视频查证支持字幕、语音转写和画面文字。")
@@ -373,7 +506,10 @@ def search_sources(cfg: Config, queries: list[str], *, video_ids: list[str] | No
             return _select(db, rows, words, count, per_video, start_ms, end_ms, skipped, warnings)
 
         results = []
-        if not expr:
+        if ordered:
+            pairs = _ordered_pairs(db, terms, scope, args, types, sources, start_ms, end_ms, max_gap_ms)
+            results, total_pairs = _select_ordered(db, pairs, terms, limit, per_video, skipped, warnings)
+        elif not expr:
             warnings.append(dict(code="EMPTY_QUERY", message="请换用更完整的关键词。"))
         elif totals["ready"]:
             results = lookup(expr, terms, limit)
@@ -390,15 +526,17 @@ def search_sources(cfg: Config, queries: list[str], *, video_ids: list[str] | No
                         if not item.get("partial_match"):
                             item.update(partial_match=True, alias_match=True)
                             results.append(item)
-        if totals["ready"] > SEARCH_TARGET_LIMIT or clipped:
+        if not ordered and (totals["ready"] > SEARCH_TARGET_LIMIT or clipped):
             warnings.append(dict(code="SEARCH_TARGETS_CAPPED", message="候选数量有限，可指定视频或收藏夹缩小范围。"))
     if not totals["ready"]:
         warnings.append(dict(code="NO_READY_VIDEO", message="所选范围内没有可用视频。"))
     elif not ((totals["speech"] and types & _TRANSCRIPT) or (totals["ocr"] and types & _OCR)):
         warnings.append(dict(code="NO_INDEXED_TEXT", message="所选视频暂无可检索的此类文字，无法核对原话。"))
-    elif not results and expr:
+    elif not results and (ordered or expr):
         warnings.append(dict(code="NO_MATCH", message="可检索的片段中未找到匹配项。"))
     out = dict(ok=True, queries=unique[:8], coverage=totals, results=results, empty=not results)
+    if ordered:
+        out.update(mode="ordered", max_gap_ms=max_gap_ms, total_pairs=total_pairs, truncated=total_pairs > len(results))
     if unavailable:
         out["unavailable"] = unavailable
     if skipped:

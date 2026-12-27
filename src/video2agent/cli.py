@@ -367,7 +367,7 @@ def _search_modalities(names: list[str]) -> list[str]:
 
 def _compact_search(data: Any) -> Any:
     """Drop repeated envelope fields from search hits; keep what evidence needs."""
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("mode") == "ordered":
         return data
     if isinstance(data.get("queries"), list):
         out = dict(data)
@@ -519,6 +519,9 @@ def _print_overview(data: dict[str, Any]) -> None:
 
 def _print_search(data: dict[str, Any]) -> None:
     print(f"query: {data.get('query') or data.get('queries')}  results: {len(data.get('results') or [])}")
+    if data.get("mode") == "ordered":
+        print(f"ordered: gap <= {data['max_gap_ms']} ms, {data['total_pairs']} pair(s)"
+              + (" (truncated)" if data["truncated"] else ""))
     if "coverage" in data:
         stats = data["coverage"]
         print(f"可用视频 {stats['ready']} 条，其中有语音文字 {stats['speech']} 条，有画面文字 {stats['ocr']} 条。")
@@ -534,6 +537,9 @@ def _print_search(data: dict[str, Any]) -> None:
         if "coverage" in data:
             print(f"- {r['title']}  {r['timecode']}–{r['end_timecode']}  {r['source']}")
             print(f"  {r['snippet']}  {r.get('url') or r['video_id']}")
+            if second := r.get("followed_by"):
+                print(f"  +{r['gap_ms']} ms  {second['timecode']}–{second['end_timecode']}")
+                print(f"  {second['snippet']}  {second.get('url') or r['video_id']}")
             continue
         print(f"- {r['timecode']}  [{r.get('score'):.2f}]  {r.get('snippet')}")
         print(f"  {r.get('citation')}  {r.get('modalities')}  {r.get('why')}")
@@ -794,6 +800,8 @@ def _make_parser() -> argparse.ArgumentParser:
     s.add_argument("--compact", action="store_true",
                    help="Trim repeated hit fields (keeps evidence_id/timecode/snippet)")
     s.add_argument("--queries", nargs="+", default=None, help="Additional query variants (model-generated synonyms)")
+    s.add_argument("--followed-by", help="Second phrase in a later cue of the same video/source; omit --queries")
+    s.add_argument("--max-gap-ms", type=int, help="With --followed-by: inclusive gap from first end to next start (ms >= 0)")
 
     e = cmd("evidence", "Build an evidence bundle with text and frames")
     e.add_argument("video_id")
@@ -2015,10 +2023,13 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {row['aspect']}: {row['coverage']}  {len(row['hits'])} hit(s)")
             return 0
         if args.command == "search":
+            ordered = args.followed_by is not None or args.max_gap_ms is not None
+            if ordered and "" in (args.start, args.end, args.modalities):
+                raise Video2AgentError("E_ARGS", "顺序检索的时间或来源筛选不能为空。")
             modalities = _search_modalities(args.modalities.split(",")) if args.modalities else None
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
-            if args.per_video is not None or args.search_ids is not None or args.uploader is not None:
+            if ordered or args.per_video is not None or args.search_ids is not None or args.uploader is not None:
                 from .cross_search import search_sources
 
                 if args.video is not None and args.search_ids is not None:
@@ -2029,6 +2040,7 @@ def main(argv: list[str] | None = None) -> int:
                     per_video=args.per_video if args.per_video is not None else 2,
                     uploader=args.uploader, collection=args.collection, limit=args.limit,
                     start_ms=start_ms, end_ms=end_ms, modalities=modalities,
+                    followed_by=args.followed_by, max_gap_ms=args.max_gap_ms,
                 )
                 if as_json:
                     _emit(data, True, compact=args.compact)

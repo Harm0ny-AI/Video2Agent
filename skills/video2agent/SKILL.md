@@ -43,9 +43,9 @@ Use `find(query, scope)` or `find(url)`. List Bilibili uploads with `find(creato
 
 ### 2. Ingest
 
-`ingest(source)` starts a video. Wait with `job_id` + `wait_ms` (max 90s). While one video is queued or running, read the other finished videos. Use `read` when captions are ready. Ask for a frame or digest when visuals matter. Wrong speech recognition language → `ingest(language)`.
+`ingest(source)`: poll with `job_id` + `wait_ms` (max 90s). Read finished videos meanwhile. Use `read` once captions are ready; frames or digest for visuals. Wrong ASR language → `ingest(language)`.
 
-Use available titles, descriptions and chapters when speech is unavailable. Fetch frames when they can answer the question. Use `find(url, community:true)` for audience reactions and attribute those reactions separately from video evidence.
+Without speech use titles, descriptions, chapters or frames. Attribute audience reactions from `find(url, community:true)` separately from video evidence.
 
 ### 3. Read
 
@@ -57,6 +57,7 @@ timestamped transcript/OCR lines, keyframes, scene cuts, and coverage. Then:
 - compare 2-10 videos → `read` (`scope:"compare"`) with `compare_video_ids` and
   `aspects`.
 - Try 2–8 terms with `read(video_id, queries)`. Across sources, use `find(scope:"library", queries, per_video:2)`. Narrow with `video_ids` or exact `uploader`. Read context before citing.
+- For order use `query`, `followed_by`, `max_gap_ms` instead of `queries`. Same video/source, first cue end to second start. Cite both.
 - a zero-hit search is not proof: read `NO_MATCH`, `OCR_NOT_INDEXED`,
   `OCR_INDEX_PARTIAL`; they say whether the text was ever read.
 

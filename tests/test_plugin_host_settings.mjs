@@ -547,7 +547,10 @@ assert.ok(toolProperties.admin_action.enum.includes('setup-local-asr'))
 assert.match(toolProperties.admin_action.description, /explicit user consent/)
 assert.equal(toolProperties.model.type, 'string')
 const { roi, events, track, compare_video_id, community, playlist, model, around, checks, creator, cursor,
-  titles, saved: savedListing, sort, ...otherToolProperties } = toolProperties
+  titles, saved: savedListing, sort, followed_by, max_gap_ms, ...otherToolProperties } = toolProperties
+assert.equal(followed_by.type, 'string')
+assert.equal(max_gap_ms.type, 'number')
+assert.ok(JSON.stringify({ followed_by, max_gap_ms }).length <= 280, 'keep cue order hints compact')
 assert.equal(creator.type, 'string')
 assert.equal(cursor.type, 'string')
 assert.ok(JSON.stringify({ creator, cursor }).length <= 210, 'keep both listing options compact')
@@ -2063,6 +2066,26 @@ assert.equal(commandArgs({ command: 'find', query: 'q', scope: 'library' })[0], 
   const library = { command: 'find', scope: 'library', query: '岗位' }
   const base = ['search', '岗位', '--limit', '8', '--json']
   assert.deepEqual(commandArgs(library), base)
+  const ordered = { ...library, followed_by: '岗位', max_gap_ms: 0 }
+  const suffix = ['--compact', '--followed-by', '岗位', '--max-gap-ms', '0']
+  assert.deepEqual(commandArgs(ordered), [...base, ...suffix])
+  assert.deepEqual(commandArgs({ ...ordered, video_ids: ['a'], per_video: 1 }),
+    [...base, '--per-video', '1', '--video-ids', 'a', ...suffix])
+  assert.deepEqual(commandArgs({ ...ordered, command: 'read', scope: 'transcript', video_id: 'a' }),
+    ['search', '岗位', '--video', 'a', '--limit', '5', '--json', ...suffix])
+  for (const bad of [
+    { scope: undefined }, { scope: 'youtube' }, { command: 'read' }, { command: 'admin' },
+    { command: 'ingest', video_ids: ['a'] }, { command: 'read', video_id: 'a', scope: 'compare' },
+    { queries: ['岗位'] }, { creator: '123' }, { followed_by: '--home' }, { followed_by: undefined },
+    { query: '' }, { followed_by: ' ' }, { max_gap_ms: undefined }, { max_gap_ms: '0' }, { max_gap_ms: -1 },
+    { max_gap_ms: 1.2 }, { max_gap_ms: true }, { max_gap_ms: 2 ** 53 }, { max_gap_ms: null },
+  ]) {
+    const request = { ...ordered, ...bad }
+    assert.equal(commandArgs(request), null)
+    const output = await registeredTool.execute(request)
+    assert.equal(output.error.code, 'E_ARGS')
+    assert.match(output.error.message, /followed_by.*max_gap_ms/)
+  }
   assert.deepEqual(commandArgs({ ...library, per_video: 1 }), [...base, '--per-video', '1', '--compact'])
   assert.deepEqual(commandArgs({ ...library, video_id: 'a', per_video: 1, uploader: '张' }),
     ['search', '岗位', '--video', 'a', '--limit', '8', '--json', '--per-video', '1', '--uploader', '张', '--compact'])
