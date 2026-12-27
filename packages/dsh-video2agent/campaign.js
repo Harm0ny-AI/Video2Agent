@@ -14,7 +14,21 @@ export function createCampaignManager({ home, startShortlistJobs, readJobSidecar
     const target = file(campaign.id)
     const tmp = target + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
     fs.writeFileSync(tmp, JSON.stringify(campaign, null, 2), 'utf8')
-    fs.renameSync(tmp, target)
+    // A Windows reader can briefly prevent replacing the existing snapshot.
+    // Retry only the atomic rename, not the wave. Keep abort() synchronous.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, target)
+        return
+      } catch (error) {
+        if (attempt === 0 && process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+          continue
+        }
+        try { fs.unlinkSync(tmp) } catch { /* Preserve the original rename error. */ }
+        throw error
+      }
+    }
   }
   function row(item) {
     const state = ['queued', 'running', 'ready', 'failed', 'canceled', 'cancelled'].includes(item.state) ? item.state : 'queued'

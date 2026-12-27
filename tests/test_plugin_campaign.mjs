@@ -73,6 +73,43 @@ assert.equal(snap.ready, 25)
 assert.equal(snap.failed, 0)
 assert.equal(snap.started, 25)
 assert.equal(campaigns.get(c.id).items.length, 25)
+
+// An atomic replace can briefly fail on Windows. Never unlink the last good
+// snapshot, repeat a wave, or silently accept a persistent write failure.
+{
+  const single = await campaigns.start(candidates.slice(0, 1), 'session-rename', 1)
+  const target = path.join(home, 'campaigns', single.id + '.json')
+  const before = started.length
+  const rename = fs.renameSync
+  for (const [code, transient] of [['EPERM', true], ['EACCES', false], ['EBUSY', false], ['EIO', false]]) {
+    const original = fs.readFileSync(target, 'utf8')
+    const failure = Object.assign(new Error('simulated replace failure'), { code })
+    const attempts = []
+    fs.renameSync = (from, to) => {
+      if (to !== target) return rename(from, to)
+      attempts.push(from)
+      assert.equal(fs.readFileSync(to, 'utf8'), original)
+      if (!transient || attempts.length === 1) throw failure
+      return rename(from, to)
+    }
+    try {
+      const retry = process.platform === 'win32' && code !== 'EIO'
+      if (retry && transient) {
+        campaigns.abort(single.id, 'stop')
+        assert.equal(campaigns.get(single.id).aborted, true)
+      } else {
+        assert.throws(() => campaigns.abort(single.id, 'not saved'), err => err === failure)
+        assert.equal(fs.readFileSync(target, 'utf8'), original)
+      }
+      assert.equal(attempts.length, retry ? 2 : 1)
+      assert.equal(new Set(attempts).size, 1)
+      assert.equal(fs.existsSync(attempts[0]), false)
+      assert.equal(started.length, before)
+    } finally {
+      fs.renameSync = rename
+    }
+  }
+}
 // A failed row must not block later waves.
 const failureCandidates = Array.from({ length: 12 }, (_, i) => ({
   video_id: 'BV1fail' + String(i).padStart(3, '0'),
@@ -223,8 +260,9 @@ assert.equal(campaigns.get(missingCampaign.id).items[0].revived, true)
   const temporaryPaths = []
   const renameSync = fs.renameSync
   fs.renameSync = (from, to) => {
+    const result = renameSync(from, to)
     if (to === target) temporaryPaths.push(from)
-    return renameSync(from, to)
+    return result
   }
   try {
     jobStates.set(youtube.items[0].job_id, 'ready')
