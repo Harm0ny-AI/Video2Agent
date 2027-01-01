@@ -1,124 +1,97 @@
-<p align="right">
-  <a href="README.md">English</a> · <b>简体中文</b>
-</p>
+<!-- mcp-name: io.github.Harm0ny-AI/video2agent -->
 
-<p align="center">
-  <img src="docs/assets/video2agent-hero.svg" alt="Video2Agent，晨光映照山湖，四张视频截图依次滑入绿色书本" width="100%">
-</p>
+<p align="right"><a href="README.md">English</a>　/　<b>简体中文</b></p>
 
-<p align="center">
-  <a href="https://github.com/Harm0ny-AI/Video2Agent/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Harm0ny-AI/Video2Agent/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://pypi.org/project/video2agent/"><img alt="PyPI" src="https://img.shields.io/pypi/v/video2agent?color=38bdf8&label=PyPI"></a>
-  <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=video2agent"><img alt="Official MCP Registry" src="https://img.shields.io/badge/MCP_Registry-official-10b981"></a>
-  <a href="https://github.com/topics/dsh-plugin"><img alt="DSH Plugin" src="https://img.shields.io/badge/DSH-native_plugin-111111"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-6ee7b7"></a>
-  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab">
-</p>
+<p align="center"><img src="docs/assets/video2agent-hero.svg" width="100%" alt="Video2Agent · 视频画面汇入一本书"></p>
 
-<h1 align="center">让任意 AI Agent 都能看懂视频。<br>Flash 也能比肩 GPT‑6.3 Astra？</h1>
+<h1 align="center">让你的 Agent 也能理解网络视频</h1>
 
-<p align="center">
-  <a href="#lvbench"><strong>LVBench 内部抽测 · 118 题</strong></a> &nbsp; Flash Max 正确率 &nbsp; 均匀抽帧 <strong>57.63%</strong> → 使用 Video2Agent <strong>77.12%</strong>
-</p>
+<p align="center">在 <b>B 站、抖音和 YouTube</b> 搜索视频，批量分析你选中的内容。<br>找教程、筛选博主投稿、对比不同观点，随时点回原片。</p>
 
-把 B 站、抖音、YouTube 链接或本地录屏交给 Agent。你可以对比收藏的教程，追问课堂上的一句话，也可以逐帧查看界面变化。支持 MCP 和 DSH 原生插件。
+<p align="center"><b>安装</b>　<a href="#快速上手">Codex &amp; Claude Code</a> &nbsp;·&nbsp; <a href="https://cursor.com/install-mcp?name=video2agent&amp;config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ%3D%3D">Cursor</a> &nbsp;·&nbsp; <a href="https://insiders.vscode.dev/redirect/mcp/install?name=video2agent&amp;config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22video2agent%22%2C%22mcp%22%5D%7D">VS Code</a> &nbsp;·&nbsp; <a href="https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/">DeepSeek Harness</a></p>
 
-> **0.9.0 新版 · 一次提问，找出多条视频里的原话**
->
-> 「我收藏的几场演讲里，谁主张一开始就报价格，谁建议等一等？把各自的原话和时间点找出来。」
->
-> 可以搜整个视频库，也可以只看某位博主或指定的几条视频。每条视频只取一处，就能听到更多人的观点。每处都带上下文和起止时间，方便回看。
+## 不用先找链接，直接说你想看什么
 
-<details>
-<summary><strong>0.9.0 还有哪些变化？</strong></summary>
+> 我想学配音，完全零基础。帮我在 B 站找三节入门课，看看哪节最早带我开口练习。推荐一节，告诉我从哪里开始跟练。
 
-- **先筛选，再看视频。** 给出 B 站 UP 主主页，按标题和日期筛选投稿，再按播放量排序。保存过的清单离线也能查。
-- **用中文搜英文演讲。** 标题是英文，配有时间对齐的中文字幕，也能用中文找到那句话。
-- **看清录屏里的关键一秒。** 短录屏遇到帧率变化、画面停留时，取帧更贴近实际播放时间。
-- **适配 DeepSeek Harness 0.4.0-rc.1。** 普通模式和 PTC 模式都能检索片段、回读字幕和查看原帧。
+Agent 可以先搜视频，再读字幕、看示范，比较每节课教什么、练什么。你也可以指定去 YouTube 找英文教程，或去抖音找短视频。
 
-[查看完整更新日志](CHANGELOG.md)
+## 给一个 B 站主页，从 308 条投稿里挑出 3 条
 
-</details>
+> 看看[这位 B 站 UP 主](https://space.bilibili.com/509330030) 2026 年上半年的投稿。标题里有“实习”的一共几条？按播放量列出前三名。
 
-<details>
-<summary><strong>从一个 B 站主页，找到最值得看的 5 条视频</strong></summary>
+我们用这个主页的 **308 条公开投稿**做了实测。符合条件的有 **16 条**，排在前面的是这三条。
 
-「帮我找出这位 UP 主过去一年播放量最高的 5 条求职视频。对比每条的前 30 秒，哪个开场最吸引人？为什么？附上原片链接。」
+| 视频 | 发布时间 | 采集时播放量 |
+| :-- | :-- | --: |
+| [实习请假](https://www.bilibili.com/video/BV1Jy5T64EFW/) | 2026-05-12 | 32,845 |
+| [为什么大厂不给实习生转正](https://www.bilibili.com/video/BV1f1V26NESj/) | 2026-06-03 | 25,291 |
+| [为什么大厂不要免费实习生](https://www.bilibili.com/video/BV1tTEc6AEWe/) | 2026-06-04 | 21,230 |
 
-给 Agent 主页链接或 UID，它就能先按标题、日期和播放量筛选。我们登录 B 站实测了一个主页，**14.6 秒列出全部 308 条公开投稿**，没有重复，也没下载视频。用时仅计获取清单，不含视频分析。
+按标题、日期和播放量选片时，只需要投稿清单。挑好后，可以在同一段对话里继续问。
 
-获取投稿清单需要启用浏览器支持，部分主页需要登录。遇到访问限制时，Agent 能看到已获取的条数，恢复访问后可继续。
+> 把这三条一起看完。分别摘出开场第一句话，对比它们怎么吸引观众，再列出每条视频给实习生的建议，附上原片链接和时间点。
 
-</details>
+## 一次对比多条视频
 
-**同看三段实拍，12 个细节，Flash 只差 1 个。** 借助 Video2Agent，DeepSeek V4.1 Flash 在犬类障碍赛和鹰收翅两道动作题上比肩原生 GPT‑6.3 Astra。拉开差距的，是水珠分离时飞向右下方的一小滴水。
+| 想做什么 | 可以这样问 |
+| :-- | :-- |
+| 比较产品实测 | 在 YouTube 找三条测试同一台笔记本的评测。把续航成绩和测试条件放在一起，看看差异出在哪。 |
+| 研究短视频开头 | 看看我在抖音收藏的这五条视频。每条前三秒说了什么、画面里出现了什么？ |
+| 查证不同观点 | 我的视频库里，谁建议一开始就报价，谁主张晚点再报？各找一句原话，附上出处。 |
 
-| 同一段视频，同一个问题 | Flash + Video2Agent | GPT‑6.3 Astra |
-| :--- | :---: | :---: |
-| 狗钻出隧道后，往哪边跳？ | **4/4** | **4/4** |
-| 鹰在第几秒收拢双翅？ | **4/4** | **4/4** |
-| 主水珠分离时，细小的飞滴在哪一侧？ | 3/4 | **4/4** |
-| **三段实拍合计** | **11/12** | **12/12** |
+在 DeepSeek Harness 里，一批可提交 **1–10 条视频**。已经收录的视频可以跨片搜索，也可以只查某位作者或指定的几条。读取个人收藏需要登录对应平台。
 
-<sub>内部对照使用无声片段，每题核对四个细节。[看原片、参考答案和评分标准](docs/video-comparison-070.md)</sub>
+## 把 Bug 录屏发给 Agent，定位出错的操作
 
-**狗从隧道哪一端钻出来？接下来往哪边跳？**
+> 帮我看一下这段 Excalidraw 录屏。黄色矩形本来在粉色椭圆下面，怎么跑到上面去了？是编组时变的，还是拖动时变的？
 
-| 3.8 秒 · 向左跑 | 5.2 秒 · 从右端钻出 | 6.2 秒 · 向右越过横杆 |
-| :---: | :---: | :---: |
-| ![狗在黄色隧道后方向左跑](docs/assets/agility-3800.jpg) | ![狗从隧道右端钻出，前爪着地](docs/assets/agility-5200.jpg) | ![狗向右跃过横杆](docs/assets/agility-6200.jpg) |
+实测时，我们给了 Astra 一段 25 秒的录屏，没告诉它该看哪一秒。它向 Video2Agent 要了三张带时间标记的拼图。
 
-<sub>Video2Agent 实测取帧，时间从片段开头算。[犬类障碍赛原片](https://commons.wikimedia.org/wiki/File:Dog-agility-06-05-28-luz-stp.ogv)自 16.5 秒起节选、转码并截图 · Eric Larson / Agility Vision · [CC BY-SA 2.5](https://creativecommons.org/licenses/by-sa/2.5/)</sub>
+1. **全片总览**　插件把 12 帧画面拼在一起，方便 Astra 对照开头和结尾，确认哪两个图形换了顺序。
+2. **画布特写**　Astra 选出 16 个时刻，插件只截取画布。对比后发现，整组还没往左移，黄色矩形就已经在上面了。
+3. **逐帧检查**　Astra 把范围缩到 15.30–15.52 秒，让插件放大三个图形重叠的地方。菱形和矩形刚被同一个虚线框圈住，矩形就盖住了椭圆。
 
-## LVBench
+**编组时就变了。** 下面是从原片截取的局部。前两帧只隔了 40 毫秒，整组左移发生在几秒之后。
 
-**8 部长视频，118 道题，Flash Max 多答对了 23 道。** 我们让 DeepSeek V4.1 Flash Max 用三种方式回答同一批问题。与均匀抽帧相比，用插件搜索转写、回看原片后，8 部视频的得分都有提升。
+| **15.48 秒** · 编组前，粉色在上 | **15.52 秒** · 刚编组，黄色在上 | **19.80 秒** · 整组左移 |
+| :--: | :--: | :--: |
+| ![粉色在上](docs/assets/layers-1548.png) | ![黄色在上](docs/assets/layers-1552.png) | ![整组左移](docs/assets/layers-1980.png) |
 
-| Flash Max 能看到什么 | 答对题数 | 正确率 |
-| :--- | ---: | ---: |
-| 只看题目和选项 | 51/118 | 43.22% |
-| 每部视频均匀抽取 256 帧 | 68/118 | 57.63% |
-| **使用 Video2Agent 自主检索和回看** | **91/118** | **77.12%** |
+**复现时可以省掉拖动这一步。** 让三个图形重叠，从上到下依次是绿色菱形、粉色椭圆、黄色矩形。只选中菱形和矩形，执行编组，检查矩形是否盖住了椭圆。
 
-比如第 3476 题问杯子内侧印着什么字。均匀抽帧组在 19:40 看到了杯子，答「Flower」。插件组往前回看了 6 秒，在 [19:34 的画面](https://www.youtube.com/watch?v=jp2M1hIEtsk&t=1174s)里读出了「FROZEN」。
+[查看 Excalidraw 原帖和录屏](https://github.com/excalidraw/excalidraw/issues/9960) · [查看同一段录屏的三组测试](docs/screen-recording-study.zh.md)
 
-本次只测了 Flash Max。三组可用的线索不同，成绩仅代表这 118 题。[查看测试方法和逐片得分](docs/long-video-evidence.md) · [核对逐题结果](docs/long-video-results.csv)
+## 0.10.0 新功能
 
----
+- **看同一界面的前后变化。** 打开一分钟以内的录屏，自动总览可以建议两个值得对照的时刻。想看清一个小按钮或数字，再让 Agent 放大局部。
+- **保留切换前后的画面。** 课程翻页、菜单闪现时，优先在变化点两侧留图。用 16 段留出视频模拟在变化点前后各 100 毫秒截图，111 处里两侧都取对的从 18 处增至 38 处。[看选帧测试](docs/screen-recording-study.zh.md#frames)
+- **按先后顺序查原话。** “找出先说‘降价’，然后 30 秒内又说‘有货’的地方。”每组结果都带两段引文、时间和间隔。只在同一视频的同一来源内配对。
 
-> **拿一段录屏试试**
-> 「画面里出现了两次『已保存』，到底哪次改动生效了？把两次提示前后的画面放在一起给我看。」
+<a id="快速上手"></a>
 
-**动作太快，看不清先后？** 试试「第 8 到 11 秒，提示音响起之前按钮已经变色了吗？把变化前后的画面给我看。」Agent 可以先找变化最明显的时刻，再按原始帧时间核对最多 8 秒的画面和突发声音。也可以跟踪一小块清晰的图案。图案被遮挡或出现多个相似目标时，跟踪可能提前停止。声音变化本身无法证明声音的来源。
+## 安装
 
-<p align="center">
-  <a href="#快速上手">30 秒上手 (MCP)</a> ·
-  <a href="#为什么选择-video2agent">为什么选它</a> ·
-  <a href="#实测数据与诚实边界">实测数据</a> ·
-  <a href="#核心能力">核心能力</a> ·
-  <a href="#原生-dsh-插件与命令行">DSH 插件与 CLI</a> ·
-  <a href="#工作原理">工作原理</a> ·
-  <a href="#文档">文档</a>
-</p>
+使用 Python 3.11 或更高版本，普通 CPU 即可。已有 `uv` 时，选择你正在用的客户端即可。
 
----
-
-<h2 id="快速上手">快速上手：MCP 服务（30 秒 · 提供 <code>uvx</code> 与 <code>pip</code> 双路径）</h2>
-
-支持纯 CPU 运行（需要 Python 3.11+，无需显卡或 Docker），首次需要处理音视频时自动准备 FFmpeg。所有客户端共享 `~/.video2agent` 本地视频库。
-
-**一键接入：**
-[在 Cursor 中安装](https://cursor.com/install-mcp?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ%3D%3D)（[直链](cursor://anysphere.cursor-deeplink/mcp/install?name=video2agent&config=eyJjb21tYW5kIjoidXZ4IiwiYXJncyI6WyJ2aWRlbzJhZ2VudCIsIm1jcCJdfQ==)） · [在 VS Code 中安装](https://insiders.vscode.dev/redirect/mcp/install?name=video2agent&config=%7B%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22video2agent%22%2C%22mcp%22%5D%7D)
-
-### 方式一：使用 `uvx` 免安装直启（已装 `uv` 推荐）
+**Codex**
 
 ```bash
-# Claude Code 一行接入
+codex mcp add video2agent -- uvx video2agent mcp
+```
+
+**Claude Code**
+
+```bash
 claude mcp add video2agent -- uvx video2agent mcp
 ```
 
-或把以下配置粘贴到 `.cursor/mcp.json`、`claude_desktop_config.json`、Cherry Studio 或任意 MCP 客户端：
+重新打开客户端，发一条视频链接，问“这条视频讲了什么？给我三个可以回看的时间点。”
+
+<details>
+<summary>其他 MCP 客户端、pip 安装与源码安装</summary>
+
+使用 mcpServers 配置的客户端可以加入以下条目。
 
 ```json
 {
@@ -131,194 +104,99 @@ claude mcp add video2agent -- uvx video2agent mcp
 }
 ```
 
-### 方式二：标准 Python `pip` 安装（没装 `uv` 也能直接用）
+如果没有 uv，先安装 Python 包，再复制第二条命令输出的配置。
 
 ```bash
-pip install video2agent
-
-# Claude Code 一行接入
-claude mcp add video2agent -- video2agent mcp
+python -m pip install video2agent
+video2agent mcp --print-config
 ```
 
-或运行 `video2agent mcp --print-config` 获取配置（也可直接复制）：
-
-```json
-{
-  "mcpServers": {
-    "video2agent": {
-      "command": "video2agent",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-**接好后直接这样问你的 Agent：**
-- *“翻一下我 B 站/抖音收藏夹里关于这个主题的视频，哪几条最值得看？”*
-- *“把这 4 条教程横向对比一下：共识是什么、哪里说法打架，标出各自的时间点。”*
-- *“这条 1 小时技术分享里，第 14 分钟那张架构对比表具体写了什么数字？”*
-- *“帮我看下这条本地 `.mp4` UI 录屏，定位画面抖动出现在哪一秒。”*
-
-> 第一条视频跑通了？点个 ⭐ 能让更多开发者找到它。
-
-<details>
-<summary><b>进阶按需开启：主动触发 Skill、本地可视化设置页、离线识别与平台登录</b></summary>
-
-#### 1. 安装配套 Skill，让 Agent 看到链接就主动调用
-部分 MCP 客户端默认懒加载工具列表。运行以下命令安装配套 Skill，让 **Claude Code、Codex、Antigravity 和 DSH** 在你贴出视频链接或提视频类问题时主动触发 Video2Agent：
-
-```bash
-video2agent setup --target all        # 或指定 claude / codex / antigravity / dsh
-```
-
-#### 2. 内置中英双语本地设置页（密钥不进聊天记录）
-想切换本地语音档位、配云端识别服务、检查 FFmpeg、切默认搜索平台，或扫码登录 B 站/抖音？直接运行：
-
-```bash
-video2agent ui
-```
-
-在已接入的 MCP 客户端里，也可以用 `open-settings` 提示词或直接说 **「打开 Video2Agent 设置页」**。API Key 保存在系统凭据库，绝不进入对话日志。
-
-#### 3. 开箱即用画面识字、高速本地语音、云端服务与平台登录（全部可选）
-- **优先读字幕与画面硬字幕直读：** 视频有可用字幕时立即读取，等到需要画面证据时才按需下载原片；遇到无软字幕视频时，可直接读取烧录在画面中的硬字幕（支持繁中/日/韩/欧/俄按需语种包），并可在设置页自由切换「**画面字幕优先**」或「**语音识别优先**」，双方自动兜底。
-- **本机画面识字：** Windows、Linux 与 macOS 均开箱内置轻量画面识字；需要更高精度时可按需开启额外本地或云端识字。
-- **高速本地语音：** 通过 `video2agent models setup` 或设置页一步安装，提供 4 档清晰选型——**SenseVoice（~230 MB，极速默认）**、**Parakeet v3（~640 MB，英文/欧洲多语）**、**Whisper Turbo（~1.0 GB，通用多语高精度）** 与 **FireRedASR（~1.7 GB，中文旗舰）**。
-- **云端可选：** 支持任意兼容 OpenAI 接口的语音/识字服务（内置 SiliconFlow 预设），只在填好 Key 并勾选开关后按需使用。
-- **平台登录可选：** YouTube 和本地视频无需登录；B 站扫码登录解锁官方 CC/AI 字幕与只读收藏夹/历史；抖音登录（`pip install "video2agent[browser]"`）持久保持登录状态，读取自己的作品、收藏与喜欢列表。
-
-</details>
-
----
-
-<h2 id="为什么选择-video2agent">为什么选择 Video2Agent</h2>
-
-<p align="center">
-  <img src="docs/assets/marketplace-card.png" alt="Video2Agent：盘活吃灰收藏夹，多平台视频检索、1–10 条对比与原片同帧核对" width="900">
-  <br>
-  <sub><b>字幕优先，按需看图</b> — 有字幕的视频秒级可读，需要看画面细节时再按时间码截取精确原帧。</sub>
-</p>
-
-收藏夹里的教程、评测、长演讲越攒越多，市面上的工具却常卡在两个极端：**纯文字字幕总结**看不见 PPT、代码和表格；**直接塞视频帧给大模型**又太费 token，长视频经常截断或静默空返回。
-
-| 对比维度 | 纯文字字幕总结 | 直接喂帧/单图插件 | **Video2Agent** |
-| :--- | :---: | :---: | :---: |
-| **覆盖平台** | 多为单条链接 | 多为本地或单条 | **B 站 + 抖音 + YouTube + 本地视频/录屏** |
-| **Agent 生态** | 单一网页/应用 | 单一插件 | **任意 MCP 客户端 + 原生 DSH 插件 + CLI** |
-| **吃灰收藏与多条对比** | 不支持 | 不支持 | **读 B 站/抖音收藏夹 + 1–10 条批量对比共识与分歧** |
-| **原片画面核对** | 看不到图表/PPT | 无跨视频全文检索 | **先搜文字与时间码，按需取精确原帧 + 同帧文字** |
-| **Token 成本** | 仅文字 | 按次看图消耗极高 | **本地优先入库，省 ~99% tokens** |
-| **诚实与可靠性** | 容易编造画面细节 | 长片常静默空结果 | **失败明确提示，未读画面如实标未知，时间码对齐原帧** |
-| **部署门槛** | 云端受限 | 常需 Docker / 显卡 | **纯 CPU 运行，全端共享本地库** |
-
----
-
-<h2 id="实测数据与诚实边界">实测数据与诚实边界</h2>
-
-| 测量项 | 实测结果 | 口径与诚实说明 |
-| :--- | :--- | :--- |
-| **[LVBench 内部抽测](#lvbench)** | **+19.49 个百分点** | 在 8 部长视频的 118 道题中，Flash Max 看均匀抽帧答对 68 题，使用插件答对 91 题。[逐片得分与测试范围](docs/long-video-evidence.md) |
-| **Token 节省** | **约省 ~99% tokens** | 先在本地检索转写与画面文字，仅按需附带 1–6 张目标原帧，对比直接把视频抽帧喂给多模态模型。 |
-| **带字幕视频启动** | **秒级响应** | 默认模式优先直接读取可用字幕，延迟下载原片，直到提问涉及具体画面细节才按需拉帧。 |
-| **长视频全量入库** | **67 分钟网课仅 61.2 秒** | 普通 CPU 实测（含 B 站 AI 字幕、1,976 段转写、114 张去重关键帧，平均内存约 243 MB，详见 [LONG-VIDEO-BENCH.md](docs/LONG-VIDEO-BENCH.md)）。无字幕长片需走完整语音转写，耗时会随音频时长增加。 |
-| **Video-MME 内部抽测** | **87.8%（79/90）** 全量本地 · **86.7%（78/90）** 轻量默认，0 猜测 | 基于 **90 题子集**（30 条短/中/长视频，95% 置信区间约 ±7–9 个百分点）的内部实测，**不等同于** 2,700 题全量排行榜（详见 [BENCH-VIDEOMME.md](docs/BENCH-VIDEOMME.md)）。 |
-
----
-
-<h2 id="核心能力">核心能力</h2>
-
-### 1. B 站、抖音、YouTube 与本地录屏一站打通
-- **B 站（`bilibili.com`、`BV`/`av`、`b23.tv`）与抖音（`douyin.com`、`v.douyin.com`）：** 无需下载即可预览章节、多 P/合集与按需热评/弹幕摘要，支持完整入库、跨片搜索，以及可选登录（抖音支持持久登录）读取 B 站收藏夹/历史与抖音作品/收藏/喜欢列表。
-- **YouTube（`youtube.com`、`youtu.be`、Shorts、Live、播放列表）：** 无需登录直接使用，智能挑单条高质量字幕、去重滚动字幕，并支持章节、播放列表与按需评论预览。
-- **本地视频与录屏（`.mp4`、`.mkv`、`.webm`、`.mov` 等）：** 原地建索引不重复拷贝，支持外挂 `.srt`/`.vtt` 字幕。
-- **中英智能搜索分流（`auto`）：** 中文提问默认直搜 B 站不卡超时；英文提问优先搜 YouTube（不可达时快速自动回退 B 站），可在设置页随时切换。
-
-### 2. 11 个专注 MCP 工具 + 对话内原图直出
-涵盖 `video_ingest`、`video_digest`、`video_read`、`video_search`、`video_evidence`、`video_frames`、`video_perceive`、`video_discover`、`video_library`、`video_account`、`video_settings`。3×3 视觉速览图、原片证据帧与 B 站登录二维码均直接在支持图片的 MCP 客户端内渲染。
-
-### 3. 批量横向对比 &amp; UI 动效/录屏分析
-- **1–10 条视频同批对比：** 一次交给 Agent 横向梳理课程、评测、访谈里的共识、分歧与遗漏。
-- **录屏与切镜分析（`video_perceive`）：** 先用纯数值识别切镜点、画面突变峰值、局部区域动效（`--roi`）、修复前后对比（`--compare`）和循环节奏，再精准抽帧排障，不撑爆上下文。
-
-### 4. 准确到帧，不装懂
-对人工字幕做音频一致性抽检，错配时自动回退语音转写；引用画面时图与文字严格来自同一帧；未读区域与越界时间码一律如实说明。
-
----
-
-<h2 id="原生-dsh-插件与命令行">原生 DSH 插件与命令行</h2>
-
-除了接入任意标准 MCP 客户端，Video2Agent 还提供 **DeepSeek Harness (DSH) 一等原生插件**（`dsh-video2agent`，已上架 [DSH 插件市场](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)）和独立命令行 **CLI**，各端共享同一份 `~/.video2agent` 本地视频库与登录态。
-
-- **DSH 原生增强体验：** 输入框粘贴链接自动识别并预览封面/标题/时长、会话内实时处理进度状态条、1–10 条视频批量队列、`/video` 快捷命令，以及设置页一键环境体检与 B 站/抖音登录卡片。
-
-```bash
-# 安装原生 DSH 插件
-dsh plugin --profile web add dsh-video2agent
-
-# 或直接使用 CLI 与内置设置页
-pip install video2agent
-video2agent ui
-video2agent ingest "https://youtu.be/jNQXAC9IVRw"
-video2agent search "elephants"
-```
-
-<details>
-<summary><b>从源码开发安装</b></summary>
+从源码安装时，在独立的 Python 环境中运行以下命令。
 
 ```bash
 git clone https://github.com/Harm0ny-AI/Video2Agent.git
 cd Video2Agent
-python -m venv .venv
-# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install -e .
+python -m pip install -e .
 video2agent doctor
 ```
 
 </details>
 
----
+### DeepSeek Harness
 
-<h2 id="工作原理">工作原理</h2>
+在 [DSH 插件市场](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)安装 **Video2Agent**。粘贴视频链接可以预览封面、标题和时长，在对话里查看处理进度和返回的画面。一次可提交 1–10 条视频。
 
-![Video2Agent 工作原理](docs/assets/architecture.svg)
+<p align="center"><img src="docs/preview-shot.png" width="710" alt="DSH 实际对话，Agent 展示六张原片截图并分析视频"></p>
 
-## 真实效果截图
+<details>
+<summary>本地设置、账号登录和命令行用法</summary>
 
-**单条视频深度分析与关键帧速览**
-
-![单条视频的详细分析](docs/preview-shot.png)
-
-**B 站 / 抖音可选登录与本地设置**
-
-![B 站和抖音登录卡片](docs/settings-page-shot.png)
-
----
-
-<h2 id="文档">文档</h2>
-
-- [架构与设计约束](docs/ARCHITECTURE.md)
-- [Video-MME 90 题抽测说明](docs/BENCH-VIDEOMME.md)
-- [长视频耗时与内存实测](docs/LONG-VIDEO-BENCH.md)
-- [边界、配额与已知限制](docs/LIMITS.md)
-- [B 站字幕与登录说明](docs/BILIBILI-SUBTITLES.md)
-- [DSH 插件市场页面](https://awesome-dsh-plugin.com/p/Harm0ny-AI/Video2Agent--packages-dsh-video2agent/)
-
-## 参与贡献
-
-欢迎到 [Discussions](https://github.com/Harm0ny-AI/Video2Agent/discussions) 交流玩法或提 Issue / PR。先看 [CONTRIBUTING.md](CONTRIBUTING.md)；提交前请运行：
+运行 `video2agent ui` 打开本地设置页，或让 Agent 打开 Video2Agent 设置。可在这里选择本地语音模型，调整字幕识别方式，登录 B 站、抖音，或配置可选的云端服务。部分主页、收藏和历史记录需要登录。
 
 ```bash
-python -m unittest discover -s tests -q
-ruff check src tests --select E,F,I --ignore E501
-node tests/test_plugin_card.mjs
-node tests/test_plugin_manifest.mjs
-node tests/test_plugin_host_settings.mjs
-node tests/test_plugin_campaign.mjs
-node tests/test_plugin_dock_state.mjs
+video2agent doctor
+video2agent ingest "https://youtu.be/jNQXAC9IVRw"
+video2agent search "elephants"
 ```
 
-## 许可证
+想让客户端更容易识别视频任务，可以运行 `video2agent setup --target codex` 安装配套 Skill。其他可选目标有 `claude`、`antigravity` 和 `dsh`。
 
-Apache-2.0。第三方声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+</details>
 
-<p align="center"><sub>如果它帮你少拖了一次 1 小时进度条，点个 ⭐ 能让更多开发者找到它。</sub></p>
+## 同一个 Astra，换三种视频工具
+
+我们让 GPT‑6.3 Astra 分别查看 6 段真实的软件录屏。三组都答对了全部 30 个评分点。与 OpenAI 官方视频工具相比，用 Video2Agent 0.10 开发版时，6 题里有 5 题更快拿到答案，**从首次调用到交卷的累计用时缩短了 41.8%**。
+
+| 视频工具 | 评分点 | 工具调用 | 首次调用到交卷，六题合计 |
+| :-- | --: | --: | --: |
+| Video2Agent 0.9.0 | 30/30 | 16 | 98.56 s |
+| Video2Agent 0.10 开发版 | 30/30 | 17 | 99.19 s |
+| OpenAI Video Understanding | 30/30 | 30 | 170.39 s |
+
+<details>
+<summary>展开看每组的耗时、Token 和测试条件</summary>
+
+| 工具 | 含启动，秒 | 工具执行，秒 | 总 Token | 未缓存输入与输出 |
+| :-- | --: | --: | --: | --: |
+| Video2Agent 0.9.0 | 272.14 | 19.31 | 482,951 | 131,535 |
+| Video2Agent 0.10 开发版 | 266.17 | 19.53 | 502,619 | 125,210 |
+| OpenAI Video Understanding | 335.00 | 48.88 | 702,473 | 120,736 |
+
+每段录屏预设 5 个评分点，三组各答一次，共 18 个独立会话。只看画面，每次最多调用 6 次工具。上表从首次工具调用计到交卷，包括模型推理。两版 V2A 的累计时间相差不到 1 秒。OpenAI 组的未缓存输入与输出最少。
+
+[6 段原片、逐题用时与计分方法](docs/screen-recording-study.zh.md)
+
+</details>
+
+<a id="lvbench"></a>
+
+### 换成 Flash，回看原片能多答对多少题？
+
+“陶瓷杯内侧印着什么？”均匀抽帧组在 19:40 看到杯子，答的是 Flower。用 Video2Agent 的 Flash 往前回看了 6 秒，读出了杯沿上的 **FROZEN**。[回到 19:34](https://www.youtube.com/watch?v=jp2M1hIEtsk&t=1174s)
+
+在 LVBench 的 8 部长视频、118 道内部抽测题上，DeepSeek V4.1 Flash Max 每部看 256 张均匀抽帧，答对 68 题。允许它查转写、自己选帧和回看后，答对 **91 题**，准确率从 57.63% 提高到 77.12%。这批视频参与过调试，两组可用的材料不同。
+
+[查看 118 题的逐片结果](docs/long-video-evidence.md) · [Flash 和 Astra 看同三段实拍的表现](docs/video-comparison-070.md)
+
+## 视频怎么处理，哪些内容会发给模型？
+
+有可用字幕时，Video2Agent 先在本机搜字幕。需要查看画面时，再读取对应片段。没有字幕时，可以使用本地语音转写或识别画面中的字幕。本地录像支持 MP4、MOV、MKV、WebM，也能读取旁边的 SRT 或 VTT 文件。
+
+MCP、命令行和 DSH 共用 `~/.video2agent` 下的视频库。检索结果里的文字和截图会交给当前 Agent。使用在线模型时，这部分内容会发给该模型的服务商。启用云端转写或识字时，对应音频或图片也会发送给所选服务商。
+
+<details>
+<summary>处理流程与缓存</summary>
+
+![从视频到可回看的原始片段](docs/assets/architecture.svg)
+
+媒体工具在首次需要时准备。媒体缓存默认上限为 20 GB，清理媒体缓存后仍能搜已保存的文字。回看画面时需要能访问原片。
+
+</details>
+
+## 文档与反馈
+
+[已知限制](docs/LIMITS.md) · [长视频性能](docs/LONG-VIDEO-BENCH.md) · [Video-MME 抽测](docs/BENCH-VIDEOMME.md) · [B 站字幕](docs/BILIBILI-SUBTITLES.md) · [架构](docs/ARCHITECTURE.md) · [更新日志](CHANGELOG.md)
+
+遇到漏掉的画面或引用错位，欢迎[提交问题](https://github.com/Harm0ny-AI/Video2Agent/issues)。附上可公开的示例、你的问题和预期时间点，会更容易复现。也可以[讨论用法](https://github.com/Harm0ny-AI/Video2Agent/discussions)或[参与开发](CONTRIBUTING.md)。
+
+[Apache 2.0](LICENSE) · [第三方许可](THIRD_PARTY_LICENSES.md)

@@ -83,6 +83,7 @@ extract_audio = lazy_call("video2agent.media", "extract_audio")
 extract_frame = lazy_call("video2agent.media", "extract_frame")
 extract_embedded_subtitle = lazy_call("video2agent.media", "extract_embedded_subtitle")
 extract_frames_batch = lazy_call("video2agent.media", "extract_frames_batch")
+extract_display_frame = lazy_call("video2agent.media", "extract_display_frame")
 extract_held_frames = lazy_call("video2agent.media", "extract_held_frames")
 probe = lazy_call("video2agent.media", "probe")
 scene_times = lazy_call("video2agent.media", "scene_times")
@@ -1820,7 +1821,7 @@ def _analyze(
         # 3) Adaptive sampling + frames.
         step("sampling", 0.38, "采样关键帧")
         max_frames = {"fast": 40, "standard": 120, "deep": 240}.get(profile, 120)
-        times = _sample_times(duration, scenes, max_frames)
+        times = _sample_times(duration, scenes, max_frames, profile != "fast")
         frame_dir = ensure_dir(work_dir / "frames")
         from .media import frame_features
         tasks = [(i, t, frame_dir / f"frame_{i:05d}.jpg") for i, t in enumerate(times)]
@@ -2097,7 +2098,34 @@ def _build_scenes(duration_ms: int, cuts: list[float]) -> list[dict[str, Any]]:
     return scenes
 
 
-def _sample_times(duration_ms: int, scenes: list[dict[str, Any]], max_frames: int) -> list[int]:
+def _prioritize_cuts(times: list[int], scenes: list[dict[str, Any]]) -> list[int]:
+    """Move nearby samples toward real cuts without increasing the decode budget."""
+    if len(scenes) < 2 or len(times) < 2:
+        return times
+    out = times.copy()
+    for i, scene in enumerate(scenes):
+        start, end = scene["start_ms"], scene["end_ms"]
+        left, right = bisect_left(times, start), bisect_left(times, end)
+        if left == right or end - start < 600:
+            continue
+        # Prefer the new scene when a single slot must serve two cuts.
+        # A sample within half a second already covers the change, except
+        # right on the transition. Never pull a distant sample across a gap.
+        gap = times[left] - start
+        if i and gap <= 1500 and not 50 <= gap <= 500:
+            if left + 1 == right or times[left + 1] - start >= 750:
+                out[left] = start + 250
+        if i + 1 == len(scenes) or (i and left + 1 == right):
+            continue
+        gap = end - times[right - 1]
+        if gap <= 1500 and not 50 <= gap <= 500:
+            if left + 1 == right or end - out[right - 2] >= 750:
+                out[right - 1] = end - 250
+    return out
+
+
+def _sample_times(duration_ms: int, scenes: list[dict[str, Any]], max_frames: int,
+                  prioritize_cuts: bool = True) -> list[int]:
     duration_ms = max(1, int(duration_ms))
     times: list[float] = []
     for s in scenes:
@@ -2118,7 +2146,7 @@ def _sample_times(duration_ms: int, scenes: list[dict[str, Any]], max_frames: in
         # Preserve first/last and evenly thin the rest.
         idx = [round(i * (len(out) - 1) / (max_frames - 1)) for i in range(max_frames)]
         out = [out[i] for i in sorted(set(idx))]
-    return out
+    return _prioritize_cuts(out, scenes) if prioritize_cuts else out
 
 
 def _local_asr_route(cfg: Config) -> tuple[bool, str | None]:
@@ -4047,6 +4075,9 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
              filename: str = "montage_sheet.jpg",
              output_dir: Path | None = None,
              detail: bool = False,
+             tight_crop: bool = False,
+             comparison: dict[str, str] | None = None,
+             opening: tuple[int, Path] | None = None,
              max_tiles: int = 16) -> tuple[str | None, list[dict[str, Any]]]:
     """Tile picture paths into one labelled image, re-flowing to the real count.
 
@@ -4069,6 +4100,14 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
         chosen.append((thumb, tile))
     if not chosen:
         return None, []
+    if comparison is not None:
+        from .screen_state import screen_pair
+
+        samples = chosen.copy()
+        if opening:
+            with suppress(OSError, ValueError), PILImage.open(opening[1]) as first:
+                samples.insert(0, (first.convert("RGB"), {"t_ms": opening[0]}))
+        comparison.update(screen_pair(samples) or {})
     width, height = chosen[0][0].size
     if height > width:
         tile_size = SHEET_TILE[::-1]
@@ -4085,6 +4124,13 @@ def _montage(cfg: Config, video_id: str, tiles: list[dict[str, Any]], *,
         tile_w, tile_h = tile_size
         cols, rows = _sheet_layout(len(chosen), tile_size=tile_size)
     label_h = 22
+    if tight_crop and not detail and len(chosen) > 1:
+        from .screen_changes import crop_layout
+
+        cols, rows, tile_w, tile_h = crop_layout(
+            len(chosen), width, height, (cols, rows, tile_w, tile_h), label_h,
+        )
+        tile_size = (tile_w, tile_h)
     sheet = PILImage.new("RGB", (tile_w * cols, (tile_h + label_h) * rows), (18, 18, 18))
     draw = ImageDraw.Draw(sheet)
     try:
@@ -5361,7 +5407,7 @@ def _survey_sheet(cfg: Config, video: dict[str, Any], start: int, end: int) -> d
             "frame_count": len(times), "timestamps_ms": times,
             "start_ms": start, "end_ms": end, "warnings": [],
             "review_hint": "按行从左到右读取时间。这是抽样，不能证明某事从未发生。"
-                           "按原图核对文字、数量和相似场景，动作顺序请同时查看前后画面。"}
+                           "小字用单帧原图核对；比较多帧时用 crop 裁出同一区域，按时间拼图。"}
 
 
 def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int = 1,
@@ -5510,6 +5556,8 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 fitted = _fit_request_times(video, at_ms=int(raw_t))
                 fitted_t = int(fitted["at_ms"] or 0)
                 _require_in_range(video, at_ms=fitted_t)
+                if around is not None and fitted["clamped_at"]:
+                    fitted_t = max(0, _media_end(video) - 200)
                 if fitted_t not in seen_req:
                     seen_req.add(fitted_t)
                     times.append(fitted_t)
@@ -5522,10 +5570,10 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             if around is not None:
                 # Fit centers before expanding: a near-end offset must never
                 # invalidate a real event. Reuse overlapping samples.
-                step = round(around * 1000)
-                last = max(0, _media_end(video) - 200)
-                anchors = sorted({min(t, last) for t in times})
-                times = sorted({max(0, min(last, t + dt)) for t in anchors for dt in (-step, 0, step)})
+                from .review import neighbors
+
+                anchors = sorted(times)
+                times = sorted(neighbors(anchors, _media_end(video), round(around * 1000)))
             dense_warnings = []
         else:
             if at_ms is None:
@@ -5539,16 +5587,13 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
         out_dir = ensure_dir(preview_dir or cfg.derived_dir / video_id / "frames")
         warnings.extend(dense_warnings)
         images = []
-        # 200ms of headroom: a seek at (end-1) fails on some containers, which made
-        # `--at` near the end return E_FRAME instead of the last frame.
-        last_ms = max(0, media_end - 200) if media_end else None
-        seen: set[int] = set()
+        # Keep every in-range timestamp, including single-frame changes near
+        # EOF. Extra count samples must not jump backwards past the last hit.
+        if dense_meta:
+            # A range may end exactly at EOF, including a one-sample range.
+            times = [min(t, media_end - 1) for t in times]
+        planned = list(dict.fromkeys(t for t in times if t < media_end))
         batch: dict[int, Path] = {}
-        planned: list[int] = []
-        for t in times:
-            tt = last_ms if last_ms is not None and t > last_ms else t
-            if tt not in planned:
-                planned.append(tt)
         batch_prefix = f"evidence_batch_{uuid4().hex}"
         speech = {}
         if (video.get("status") == "ready" and media_end >= LONG_VIDEO_MS
@@ -5564,6 +5609,10 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                 keys = sorted(speech)
                 speech = {t: speech[t] for t in (keys[round(i * (len(keys) - 1) / 5)] for i in range(6))}
         held = False
+        compare = overview_sheet and not crop and (width or 0) > 0 and 0 < media_end <= 60_000 and 4 <= len(planned) <= 16
+        # An opening screen can vanish before the first midpoint. Probe once
+        # in the same batch without altering the requested coverage grid.
+        opening_ms = 400 if compare and planned[0] > 1100 else None
         if planned:
             # Small detail sheets can use up to 640px per tile without
             # encoding a full-size intermediate JPEG for every tile. Crops
@@ -5577,20 +5626,17 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
                     fmt=fmt, prefix=batch_prefix, home=cfg.home, fps=video.get("fps"),
                     duration_ms=media_end)
                 held = bool(batch)
-            if not batch and len(planned) > 1:
+            # A next-frame seek at the final millisecond can fail the whole
+            # batch. Decode just that held picture separately.
+            batch_times = [t for t in planned if t != media_end - 1]
+            if not batch and len(batch_times) > 1:
                 batch = extract_frames_batch(
-                    video["source_path"], planned, out_dir,
+                    video["source_path"], batch_times, out_dir,
                     width=0 if crop else batch_width, fmt=fmt,
                     prefix=batch_prefix, home=cfg.home,
+                    **({"opening_ms": opening_ms} if opening_ms is not None else {}),
                     **({"preview": True} if preview_dir and windows is not None else {}))
-        for i, t in enumerate(times):
-            # A window or `--count 8` can walk past the last addressable frame.
-            # Clamp it and drop duplicates instead of returning the same frame twice.
-            if last_ms is not None and t > last_ms:
-                t = last_ms
-            if t in seen:
-                continue
-            seen.add(t)
+        for i, t in enumerate(planned):
             out = batch.get(t)
             if out is not None:
                 try:
@@ -5619,26 +5665,19 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
             # thumbnail width used for the full-frame default.
             extract_width = 0 if crop else width
             try:
-                extract_frame(video["source_path"], t, out, width=extract_width, fmt=fmt, home=cfg.home)
+                decode = extract_display_frame if t == media_end - 1 else extract_frame
+                try:
+                    decode(video["source_path"], t, out, width=extract_width, fmt=fmt, home=cfg.home)
+                except Video2AgentError as exc:
+                    # A seek after the final frame's PTS has no next picture.
+                    # Recover the displayed picture at t, never an unrelated time.
+                    if exc.code != "E_FRAME" or not 1 < media_end - t <= 1000:
+                        raise
+                    extract_display_frame(video["source_path"], t, out, width=extract_width, fmt=fmt, home=cfg.home)
                 final_path, crop_meta = _crop_image(out, crop, scale, private=bool(crop))
                 images.append({"t_ms": t, "path": str(final_path), "timecode": format_timecode(t),
                                **({"crop": crop_meta} if crop_meta else {})})
             except Exception as first_error:
-                # A seek within the last second can fail on some containers; clamp to
-                # the last addressable moment and try once, rather than failing a
-                # `--count 8` request at frame two (reproduced in review).
-                if last_ms is not None and t != last_ms and last_ms not in seen:
-                    try:
-                        retry_out = out_dir / f"{raw_prefix}_{last_ms}_{i}.{fmt}"
-                        extract_frame(video["source_path"], last_ms, retry_out, width=extract_width, fmt=fmt, home=cfg.home)
-                        retry_path, retry_meta = _crop_image(retry_out, crop, scale, private=bool(crop))
-                        seen.add(last_ms)
-                        images.append({"t_ms": last_ms, "path": str(retry_path),
-                                       "timecode": format_timecode(last_ms),
-                                       **({"crop": retry_meta} if retry_meta else {})})
-                        continue
-                    except Exception:
-                        pass
                 if images:
                     warnings.append(_warn(
                         "FRAME_SKIPPED",
@@ -5704,9 +5743,8 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
         # This is guidance only. Keep all original evidence and allow a closer
         # look when the question actually requires finer precision.
         result["review_hint"] = (
-            "短片核对建议：先用已有画面按时间顺序回答。通常 1 张总览加 1–2 轮细查就够了。"
-            "若仍有疑点，把不同时间一次传入 at（逗号隔开，最多 8 张独立原图，可裁切）。"
-            "不要逐张重复取图。按提问精度给出时间范围，看不清的细节标明不确定。"
+            "读小字或数值，选一个时刻用 at 看原图。比较变化时，用 crop 裁同一区域，at 传多个时刻拼图。"
+            "已有证据够用就停止，不在模糊缩略图上猜。"
         )
     if dense_meta:
         result.update({"window": dense_meta, "mode": dense_meta.get("mode"),
@@ -5716,11 +5754,20 @@ def frames(cfg: Config, video_id: str, *, at_ms: int | None = None, count: int =
         # Two reviews can share endpoints and count but differ in the middle.
         # Do not replace the first one's evidence with the second one's picture.
         layout = "detail" if media_end >= LONG_VIDEO_MS else "optimized"
-        key = stable_id("v", video.get("sha256"), [tile["t_ms"] for tile in tiles], crop, scale, width, fmt,
-                        "held" if held else layout)
+        if crop and media_end < LONG_VIDEO_MS:
+            layout = "tight-crop"
+        if held:
+            layout = "held-" + layout if crop else "held"
+        key = stable_id("v", video.get("sha256"), [tile["t_ms"] for tile in tiles], crop, scale, width, fmt, layout)
+        pair: dict[str, str] = {}
+        opening = (opening_ms, batch[opening_ms]) if opening_ms is not None and opening_ms in batch else None
         path, meta = _montage(cfg, video_id, tiles, filename=f"{prefix}_{key}.jpg",
-                              output_dir=preview_dir, detail=media_end >= LONG_VIDEO_MS)
+                              output_dir=preview_dir, detail=media_end >= LONG_VIDEO_MS, tight_crop=bool(crop),
+                              **({"comparison": pair, "opening": opening} if compare else {}))
         if path:
+            if pair:
+                result["state_pair"] = pair
+                result["review_hint"] = "需要比较相似界面时，可将 state_pair 传给 frames 核对原图。证据足够就停止。"
             for item in meta:
                 if item.get("t_ms") in speech:
                     item["transcript_excerpt"] = speech[item["t_ms"]]

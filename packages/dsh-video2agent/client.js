@@ -206,10 +206,8 @@ window.__ModuleLoader__.load({
       '[data-vp-seg] button[data-on="1"]{background:var(--vp-accent);color:#fff;box-shadow:0 1px 4px rgba(10,132,255,.22);}',
       '[data-vp-seg] button:hover:not([data-on="1"]):not(:disabled){color:var(--vp-accent);}',
       '[data-vp-seg] button:disabled{opacity:.45;cursor:default;}',
-      '[data-vp-site="cn"]{background:var(--vp-accent)!important;border-color:var(--vp-accent)!important;color:#fff!important;text-decoration:none;}',
-      '[data-vp-site="cn"]:hover{filter:brightness(.94);}',
-      '[data-vp-site="intl"]{background:rgba(127,127,127,.06)!important;border-color:var(--vp-glass-line)!important;color:var(--vp-muted,#63605a)!important;text-decoration:none;}',
-      '[data-vp-site="intl"]:hover{background:var(--vp-accent-soft)!important;color:var(--vp-accent)!important;}',
+      '[data-vp-site]{color:var(--vp-accent);font-size:12.5px;text-decoration:none;white-space:nowrap;}',
+      '[data-vp-site]:hover,[data-vp-site]:focus-visible{text-decoration:underline;}',
       '[data-vp-settings-row]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid rgba(120,120,120,.12);font-size:13px;}',
       '[data-vp-settings-row] select{border:1px solid rgba(120,120,120,.22);border-radius:8px;background:transparent;color:inherit;padding:4px 8px;font:12px/1.4 inherit;}',
       '[data-vp-settings-row] input{width:16px;height:16px;accent-color:var(--vp-accent);}',
@@ -2995,13 +2993,12 @@ window.__ModuleLoader__.load({
         EnvironmentCard(),
 
         h('div', { 'data-vp-cloud': '' },
-          h('div', { 'data-vp-bili-head': '' },
+          h('div', { 'data-vp-bili-head': '', style: { flexWrap: 'wrap', rowGap: '4px' } },
             h('span', { 'data-vp-bili-title': '' }, '获取 API Key'),
-          ),
-          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px', fontWeight: '600' } }, '可查看服务商提供的免费额度'),
-          h('div', { 'data-vp-bili-actions': '', style: { marginTop: '8px', flexWrap: 'wrap' } },
-            h('a', { href: cloud.invite_url || 'https://cloud.siliconflow.cn/i/gFnkeTR4', target: '_blank', rel: 'noreferrer noopener', 'data-vp-bili-btn': '', 'data-vp-site': 'cn' }, '国内站 · 邀请注册'),
-            h('a', { href: cloud.international_url || 'https://www.siliconflow.com', target: '_blank', rel: 'noreferrer noopener', 'data-vp-bili-btn': '', 'data-vp-site': 'intl' }, '国际站 · 无邀请码')
+            cloudDraft.provider === 'siliconflow' ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+              h('a', { href: cloud.site_url || 'https://cloud.siliconflow.cn', target: '_blank', rel: 'noreferrer noopener', 'data-vp-site': 'cn' }, '硅基流动国内站 ↗'),
+              h('a', { href: cloud.international_url || 'https://www.siliconflow.com', target: '_blank', rel: 'noreferrer noopener', 'data-vp-site': 'intl' }, '硅基流动国际站 ↗')
+            ) : null
           ),
           h('div', { 'data-vp-bili-actions': '', style: { marginTop: '8px', flexWrap: 'wrap' } },
             h('input', {
@@ -3024,7 +3021,6 @@ window.__ModuleLoader__.load({
               },
             }, '清除')
           ),
-          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '国内站注册可获得赠金'),
           cloud.source === 'env' ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, '当前使用的是系统环境中的 Key。') : null,
           cloud.testMessage ? h('div', { 'data-vp-bili-hint': '', style: { marginTop: '4px' } }, cloud.testMessage) : null,
           keyErrorMessage ? h('div', { 'data-vp-warn': 'err', role: 'alert', style: { marginTop: '6px' } }, keyErrorMessage) : null,
@@ -3235,11 +3231,6 @@ window.__ModuleLoader__.load({
             // Saving while the current config is unknown would post defaults and
             // could clear the stored key (provider/base change -> clear_key).
             h('button', { 'data-vp-bili-btn': '', disabled: !!cloudBusy || cloud.state === 'error', onClick: saveCloudConfig }, cloudBusy === 'config' ? '保存中…' : '保存配置')
-          ),
-          h('div', { 'data-vp-bili-hint': '', style: { marginTop: '8px' } },
-            '默认模型免费；具体定价请前往',
-            h('a', { href: 'https://cloud.siliconflow.cn', target: '_blank', rel: 'noreferrer noopener', style: { color: 'var(--vp-accent)' } }, '硅基流动官网'),
-            '查看。'
           ),
           // role=alert so screen readers announce a failed read/save instead of
           // leaving it as an unlabelled visual hint.

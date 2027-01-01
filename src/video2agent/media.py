@@ -331,7 +331,8 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
                          *, width: int | None = 1280, fmt: str = "jpg",
                          prefix: str = "batch", home: Path | None = None,
                          check_cancel: Callable[[], None] | None = None,
-                         video_stream_index: int | None = None, preview: bool = False) -> dict[int, Path]:
+                         video_stream_index: int | None = None, preview: bool = False,
+                         opening_ms: int | None = None) -> dict[int, Path]:
     """Extract several frames in one ffmpeg process, exactly like `extract_frame`.
 
     Nearby frames can share a decoder after one seek. Each output still
@@ -339,6 +340,8 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
     independent seeks so the decoder doesn't have to walk the gaps.
     """
     times = sorted({int(t) for t in times_ms})
+    if times and opening_ms is not None and 0 <= opening_ms < times[0]:
+        times.insert(0, opening_ms)
     if len(times) < 2 or len(times) > 24:
         return {}
     out_root = ensure_dir(Path(out_dir))
@@ -351,7 +354,9 @@ def extract_frames_batch(video_path: str | Path, times_ms: list[int], out_dir: s
     anchors: list[int] = []
     groups: list[int] = []
     for t in times:
-        if not anchors or times[0] < 0 or t - anchors[-1] > 2500:
+        # Keep the overview's seek groups identical with or without the
+        # extra opening frame, including the fast path for sparse previews.
+        if not anchors or anchors[-1] == opening_ms or times[0] < 0 or t - anchors[-1] > 2500:
             anchors.append(t)
         groups.append(len(anchors) - 1)
     modes = (True, False) if len(anchors) < len(times) else (False,)

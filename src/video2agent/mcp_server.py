@@ -617,8 +617,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "video_frames",
             "description": (
                 "Inspect local video directly. Pass its absolute path as video_id without ingest. Omit times on a path or recent preview ID for a full-video sheet "
-                "(10 frames, or count=2–16). For detail use at. Ranges and lists use one sheet on paths and recent preview IDs. Use sheet=false for individual "
-                "images. For brief scenes use sampling_mode='survey' with start/end only (up to 360s). "
+                "(10 frames, or count=2–16). Read small text on one original frame with at. For changes compare the same crop "
+                "at multiple times on one sheet. For brief scenes use sampling_mode='survey' with start/end only (up to 360s). "
                 "mode='candidates' requires a separately indexed video ID, not a file or preview. mode='ocr' reads a short window."
             ),
             "inputSchema": {
@@ -644,7 +644,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "start": {"type": "string"},
                     "end": {"type": "string"},
                     "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
-                    "sheet": {"type": "boolean", "description": "Automatic for path and recent preview ID ranges and time lists. Set false for individual images."},
+                    "sheet": {"type": "boolean", "description": "One image for a sequence. Automatic for local ranges and lists. False sends each image separately."},
                     "windows": {"type": "integer", "minimum": 2, "maximum": 16},
                     "crop": {"type": "string", "description": "Normalized crop x,y,w,h (0-1)."},
                     "scale": {"type": "number", "minimum": 1.0, "maximum": 3.0, "default": 1.0},
@@ -664,8 +664,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "video_perceive",
             "description": (
-                "Survey motion, cuts, loops and capture quality. For quick gestures or sound timing, "
-                "use events=true on a short window, then video_frames before/after peaks_ms (append ms). "
+                "Pass a local video path or ID. Survey motion, cuts, loops and capture quality. For brief UI changes or sound timing, "
+                "use events=true on a short window, then video_frames with at=events.inspect_at and sheet=true. "
                 "Returns numbers and normalized crops. Compare recordings separately. "
                 "Videos longer than 10 minutes require a start/end window."
             ),
@@ -1431,6 +1431,8 @@ class McpServer:
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
         limit = args.get("limit", 8) if ordered else _int_arg(args, "limit", 8, low=1, high=30)
+        if ordered and type(limit) is int:
+            limit = min(limit, 30)
         modalities_raw = args.get("modalities")
         modalities = None
         if modalities_raw is not None:
@@ -1598,10 +1600,10 @@ class McpServer:
 
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
-        preview_id = ref in self._preview_ids
-        default_sheet = cli.local_sheet_default(ref, args.get("at"), start_ms, end_ms)
-        if preview_id and ((start_ms is not None and end_ms is not None) or "," in str(args.get("at") or "")):
-            default_sheet = True
+        preview_id = ref in self._preview_ids or (
+            (args.get("at") is None or "," in str(args["at"])) and cli.is_preview_id(cfg, ref)
+        )
+        default_sheet = cli.local_sheet_default(ref, args.get("at"), start_ms, end_ms, preview=preview_id)
         sheet = _bool_arg(args, "sheet", default_sheet)
         windows = _int_arg(args, "windows", 6, low=2, high=16) if args.get("windows") is not None else None
         count = _int_arg(args, "count", 1, low=1, high=16)
@@ -1621,7 +1623,7 @@ class McpServer:
 
         vid, local_path = cli.resolve_frame_source(cfg, ref)
         windowed = start_ms is not None or end_ms is not None
-        if (local_path or preview_id) and args.get("at") is None and not windowed and checks is None:
+        if (local_path or preview_id or sheet) and args.get("at") is None and not windowed and checks is None:
             at_ms, sheet = None, True
         max_frames = min(16 if sheet else 15, count) if windowed and count > 1 else (12 if windowed else count)
         # A direct preview returns embedded images, never paths. Keep its files
@@ -1675,7 +1677,7 @@ class McpServer:
 
         cli._require_deps()
         cfg = self._load_cfg()
-        vid = cli.resolve_video_ref(cfg, _require_str(args, "video_id"))
+        ref = _require_str(args, "video_id")
         start_ms = parse_time_ms(str(args["start"])) if args.get("start") is not None else None
         end_ms = parse_time_ms(str(args["end"])) if args.get("end") is not None else None
         brief = _bool_arg(args, "brief", False)
@@ -1684,10 +1686,13 @@ class McpServer:
         roi = _require_str(args, "roi") if args.get("roi") is not None else None
         track = _require_str(args, "track") if args.get("track") is not None else None
         detail = cli._event_options(_bool_arg(args, "events"), track, args.get("compare_video_id"))
-        compare_id = (cli.resolve_video_ref(cfg, _require_str(args, "compare_video_id"))
+        vid, local_path = cli.resolve_frame_source(cfg, ref)
+        compare_id = (cli.resolve_frame_source(cfg, _require_str(args, "compare_video_id"))[0]
                       if args.get("compare_video_id") is not None else None)
         data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms, fps=fps, max_frames=max_frames,
                         brief=brief, roi=roi, compare_video_id=compare_id, **detail)
+        if local_path and vid not in self._preview_ids:
+            self._preview_ids.append(vid)
         return _tool_ok(_redact_payload(data))
 
     def _tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:

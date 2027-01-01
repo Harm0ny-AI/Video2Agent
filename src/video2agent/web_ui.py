@@ -992,6 +992,9 @@ _HTML_TEMPLATE = """<!doctype html>
     .cloud-switches.inactive { opacity: 0.58; }
     .cloud-switches.inactive label { cursor: default; }
     .cloud-key { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 10px; }
+    .cloud-sites { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+    .cloud-sites a { color: var(--accent); text-decoration: none; }
+    .cloud-sites a:hover, .cloud-sites a:focus-visible { text-decoration: underline; }
     pre {
       margin: 8px 0 0;
       padding: 10px 12px;
@@ -1068,9 +1071,9 @@ _HTML_TEMPLATE = """<!doctype html>
         textReading: "Local text reading",
         browserLogin: "Browser sign-in",
         cloudDisconnected: "Not connected",
-        freeBanner: "Check whether your provider offers a free allowance.",
-        siteCn: "China Site · Invite Sign-up",
-        siteIntl: "Global Site",
+        getApiKey: "Get an API key",
+        siteCn: "SiliconFlow China",
+        siteIntl: "SiliconFlow Global",
         keyPlaceholderNew: "Paste API Key",
         keyPlaceholderSaved: "Saved (enter a new Key to replace)",
         saveKey: "Save Key",
@@ -1191,9 +1194,9 @@ _HTML_TEMPLATE = """<!doctype html>
         textReading: "本机画面识字",
         browserLogin: "浏览器登录",
         cloudDisconnected: "尚未连接",
-        freeBanner: "可查看服务商提供的免费额度",
-        siteCn: "国内站 · 邀请注册",
-        siteIntl: "国际站",
+        getApiKey: "获取 API Key",
+        siteCn: "硅基流动国内站",
+        siteIntl: "硅基流动国际站",
         keyPlaceholderNew: "粘贴 API Key",
         keyPlaceholderSaved: "已保存，输入新 Key 可替换",
         saveKey: "保存 Key",
@@ -1209,7 +1212,7 @@ _HTML_TEMPLATE = """<!doctype html>
         ocrModel: "云端识字模型",
         useCloudAsr: "无字幕视频优先使用云端转写",
         useCloudOcr: "精读画面文字时使用云端识字",
-        cloudNeedsKey: "本机已可直接完成转写与识字；如需改用云端接口，先保存 API Key 后即可开启。",
+        cloudNeedsKey: "本地转写和识字无需密钥。使用云端服务时，请先保存 API Key。",
         saveCloud: "保存云端配置",
         localTitle: "本机模型",
         localAsrLabel: "语音转写",
@@ -1594,11 +1597,11 @@ _HTML_TEMPLATE = """<!doctype html>
               <button id="btn-clear-key" ${!cloud.configured || cloud.source === "env" ? "disabled" : ""}>${esc(t("clearKey"))}</button>
             </div>
             ${cloud.source === "env" ? `<div class="hint">${esc(t("envKeyNote"))}</div>` : ""}
-            <div class="row">
-              <a class="btn" href="${esc(cloud.invite_url || "https://cloud.siliconflow.cn/i/gFnkeTR4")}" target="_blank" rel="noreferrer noopener">${esc(t("siteCn"))}</a>
-              <a class="btn" href="${esc(cloud.international_url || "https://www.siliconflow.com")}" target="_blank" rel="noreferrer noopener">${esc(t("siteIntl"))}</a>
-              <span class="hint" style="margin:0">${esc(t("freeBanner"))}</span>
-            </div>
+            ${cd.provider === "siliconflow" ? `<div class="hint cloud-sites">
+              <span>${esc(t("getApiKey"))}</span>
+              <a href="${esc(cloud.site_url || "https://cloud.siliconflow.cn")}" target="_blank" rel="noreferrer noopener">${esc(t("siteCn"))} ↗</a>
+              <a href="${esc(cloud.international_url || "https://www.siliconflow.com")}" target="_blank" rel="noreferrer noopener">${esc(t("siteIntl"))} ↗</a>
+            </div>` : ""}
           </div>
           ${msgHtml(appState.msg.cloud)}
         </div>

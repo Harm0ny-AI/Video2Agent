@@ -8,10 +8,9 @@ description: >-
 
 # Video2Agent
 
-For local video, pass the absolute path as `video_id` to `frames`. Use `at` for
-a known moment or omit times for a 10-frame overview. Reuse the returned ID.
-Narrow with `start/end` and `windows`, raise `fps` for brief motion or crop for
-small text. Stop when supported. For dialogue use `ingest` and `read`.
+Pass a local absolute path as `video_id` to `frames` or `perceive`. Reuse its ID.
+Use `at` or omit times for a 10-frame overview. Narrow with `start/end` and
+`windows`. Raise `fps` for motion. For dialogue use `ingest` and `read`.
 
 ## When video is the better source
 
@@ -89,9 +88,8 @@ colour, layout):
 
 ### 5. Motion (perceive)
 
-For a sequence, start with one frame sheet. For a motion survey use `perceive`
-with `brief:true`. Over 10 min, set `start`/`end`. Check unresolved `peaks_ms`
-in one `frames` call (`at=inspect_at`, `sheet:true`, crop small objects).
+Survey with `perceive` and `brief:true`. Over 10 min, set `start`/`end`.
+Check `events.inspect_at` with `frames` (`sheet:true`). Compare the same `crop` across times.
 
 - For fast motion or sound timing, set `events:true` with up to 8s of video.
   Sound onsets cannot identify the sound. Check coverage before claiming absence.

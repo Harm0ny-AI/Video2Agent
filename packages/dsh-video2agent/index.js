@@ -752,7 +752,7 @@ Use video2agent find first for video requests, creator posts, demonstrations, ha
 For a local video and a purely visual question at known times, use ingest with source, scope:"visual" and at to get the frames immediately. For speech, sound, general analysis or a URL, ingest normally; use wait_ms:90000 with one source needed now. Use job_id only to check progress and video_id to inspect content. Reuse sufficient text and inspect frames for visual claims.
 Known times: inspect those exact frames first. For a short sequence use one sheet (start/end, windows:16). For multiple unknown events in long videos, first locate them with frames mode:"survey" (start/end only, successive 3–6 min ranges). Batch independent ranges. Sparse samples cannot prove absence.
 For actions, use at with around:1 to see a second before and after up to five moments on one sheet. Batch close-ups with comma-separated at and crop. For counts, group continuous phases, distinguish replays and check endings. Reuse supported evidence. When observations conflict or remain uncertain, use frames checks once with their times. Omit answers for a single doubt. Never invent a second view. Expand only for unresolved order or counts. Flag uncertainty.
-For precise timing use perceive events:true only on the unresolved interval (up to 8s). Use brief:true for a broad motion survey. Verify peaks_ms with frames at=inspect_at when needed. Sound onsets alone cannot identify a sound.
+For brief changes use perceive events:true on up to 8s. Verify events.inspect_at on one frame sheet. Use brief:true for a motion survey. Sound onsets alone cannot identify a sound.
 Use find with a concrete query. Try a different search term only when useful. Bilibili posts: use creator with UID or space URL, omit query. For names search by query first. Repeat filters with cursor. Do not ingest for list requests.
 When asked for multiple library sources use find with scope:"library" and per_video. Read matching passages for context.
 Use scope:"douyin" for a Douyin creator. If login is required, tell the user and do not silently replace it with a web search.
@@ -1669,7 +1669,8 @@ function commandArgs(args) {
     }
     if (!windowed && !hasEdge(args.at)) {
       const file = String(args.video_id)
-      if (!path.isAbsolute(file) || /^[/\\]{2}/.test(file) || args.around != null || args.mode === 'change') return null
+      const id = /^vid_[a-zA-Z0-9_-]+$/.test(file)
+      if ((!id && !path.isAbsolute(file)) || /^[/\\]{2}/.test(file) || args.around != null || args.mode === 'change') return null
       return ['frames', file, '--count', String(clampInt(args.count, 10, 2, 16)), '--sheet', '--json']
     }
     const out = ['frames', String(args.video_id)]
@@ -1691,7 +1692,7 @@ function commandArgs(args) {
     const atParts = windowed ? [] : String(args.at).split(',').filter(s => s.trim())
     const manyMoments = atParts.length > 7 || (atParts.length === 1 && Number(args.count) >= 8)
     if (args.sheet || localSheet || (args.sheet == null && manyMoments)) out.push('--sheet')
-    else if (local && args.sheet === false) out.push('--no-sheet')
+    else if (args.sheet === false) out.push('--no-sheet')
     if (args.crop) out.push('--crop', String(args.crop))
     if (args.scale !== undefined) out.push('--scale', String(Math.max(1, Math.min(3, Number(args.scale) || 1))))
     out.push('--json')
@@ -1724,7 +1725,7 @@ function commandArgs(args) {
     const [query, ...variants] = searchTerms(args)
     if (!query) return null
     // An empty --video made the CLI filter on an empty id; only pass it when real.
-    const out = ['search', query, '--limit', String(clampInt(args.limit, 8, 1, 20)), '--json']
+    const out = ['search', query, '--limit', String(clampInt(args.limit, 8, 1, 30)), '--json']
     if (args.video_id) out.splice(2, 0, '--video', String(args.video_id))
     for (const k of ['start', 'end']) {
       if (args[k] == null || args[k] === '') continue
@@ -5954,7 +5955,7 @@ function guardWrite(req, res) {
         covers: { type: 'boolean', description: 'find: OCR covers for visual matching (default off, ~10s).' },
         source: { type: 'string', description: 'ingest: local path or URL. For pixels only at known times, pass an absolute local video path with scope:visual and at. Returns frames without transcribing. Ingest normally for speech.' },
         url: { type: 'string', description: 'find: preview a video URL for title, cover, duration, chapters, and Bilibili parts when available. YouTube playlist URLs list entries.' },
-        video_id: { type: 'string', description: 'Video ID or indexed BV/URL. For frames pass an absolute local video path directly. Omit times for a whole-video sheet. Reuse the returned ID.' },
+        video_id: { type: 'string', description: 'Video ID or indexed BV/URL. For frames or perceive pass an absolute local video path or its preview ID. Omit times on frames for a whole-video sheet.' },
         compare_video_ids: {
           type: 'array',
           items: { type: 'string' },
@@ -6001,7 +6002,7 @@ function guardWrite(req, res) {
         max_images: { type: 'number', description: 'evidence: image budget for a multi-moment call (1-6).' },
         crop: { type: 'string', description: 'frames: normalized x,y,w,h (0-1).' },
         roi: { type: 'string', description: 'perceive: normalized x,y,w,h (0-1) for higher-detail motion in a region.' },
-        events: { type: 'boolean', description: 'perceive: check quick visual changes and sound onsets within 8 seconds of one video. Set start/end. Verify frames around peaks_ms. Check coverage.' },
+        events: { type: 'boolean', description: 'perceive: check quick visual changes and sound onsets within 8 seconds. Set start/end. Check frames at events.inspect_at and verify coverage.' },
         track: { type: 'string', description: 'perceive: only for a distinctive patch located in the first frame, normalized x,y relative to roi. Implies events. Verify candidate_only identity visually. Stop at lost or ambiguous matches.' },
         compare_video_id: { type: 'string', description: 'perceive: second video ID for a before/after diff. Omit for events and track.' },
         scale: { type: 'number', description: 'frames: crop upscale 1-3.' },
@@ -6018,7 +6019,7 @@ function guardWrite(req, res) {
         windows: { type: 'number', description: 'frames: split start/end into 2-16 windows.' },
         force: { type: 'boolean', description: 'ingest: re-index an existing video.' },
         format: { type: 'string', enum: ['md', 'html', 'json', 'knowledge'], description: 'export: md/html/json/knowledge.' },
-        limit: { type: 'number', description: 'Result limit (default 8; map 50; account/douyin 50).' },
+        limit: { type: 'number', description: 'Results (default 8, library max 30, map/account/douyin 50).' },
         images: { type: 'number', description: 'evidence: 0-6 images (default 2; use 0 when transcript/OCR text answers).' },
         include_images: { type: 'boolean', description: 'frames (candidates): one montage image.' },
         ocr_tiles: { type: 'boolean', description: 'evidence/ocr: tile small text.' },

@@ -795,7 +795,7 @@ def _make_parser() -> argparse.ArgumentParser:
     s.add_argument("--collection", default=None)
     s.add_argument("--start", default=None)
     s.add_argument("--end", default=None)
-    s.add_argument("--limit", type=int, default=8)
+    s.add_argument("--limit", type=int, default=8, help="Search results to return (default 8, max 30)")
     s.add_argument("--modalities", default=None, help="transcript,ocr")
     s.add_argument("--compact", action="store_true",
                    help="Trim repeated hit fields (keeps evidence_id/timecode/snippet)")
@@ -1478,8 +1478,20 @@ def resolve_frame_source(cfg: Any, ref: str) -> tuple[str, bool]:
     return data["video_id"], True
 
 
-def local_sheet_default(ref: str, at: str | None, start_ms: int | None, end_ms: int | None) -> bool:
-    return Path(ref).is_absolute() and (
+def is_preview_id(cfg: Any, ref: str) -> bool:
+    """A direct preview can be resumed by another process without indexing it."""
+    if not ref.startswith("vid_"):
+        return False
+    with Database(cfg.db_path) as db:
+        return bool(db.one(
+            "SELECT 1 FROM videos WHERE id=? AND status='source_ready' AND source_kind='local' "
+            "AND source_path IS NOT NULL AND sha256 IS NOT NULL AND media_released_at IS NULL", [ref],
+        ))
+
+
+def local_sheet_default(ref: str, at: str | None, start_ms: int | None, end_ms: int | None,
+                        *, preview: bool = False) -> bool:
+    return (preview or Path(ref).is_absolute()) and (
         (start_ms is not None and end_ms is not None) or "," in str(at or "")
     )
 
@@ -1699,7 +1711,7 @@ def main(argv: list[str] | None = None) -> int:
         _require_deps()
         # Accept the BV id / URL a model has in hand instead of demanding the
         # internal vid_ id first (a wasted round-trip in a real 2026-11-14 log).
-        if getattr(args, "video_id", None) and args.command != "frames":
+        if getattr(args, "video_id", None) and args.command not in ("frames", "perceive"):
             args.video_id = resolve_video_ref(cfg, args.video_id)
         if isinstance(getattr(args, "video_ids", None), list) and args.video_ids:
             args.video_ids = [resolve_video_ref(cfg, v) for v in args.video_ids]
@@ -1948,8 +1960,9 @@ def main(argv: list[str] | None = None) -> int:
             start_ms = parse_time_ms(args.start) if args.start else None
             end_ms = parse_time_ms(args.end) if args.end else None
             detail = _event_options(args.events, args.track, args.compare)
-            compare_id = resolve_video_ref(cfg, args.compare) if args.compare is not None else None
-            data = perceive(cfg, args.video_id, start_ms=start_ms, end_ms=end_ms,
+            vid, _ = resolve_frame_source(cfg, args.video_id)
+            compare_id = resolve_frame_source(cfg, args.compare)[0] if args.compare is not None else None
+            data = perceive(cfg, vid, start_ms=start_ms, end_ms=end_ms,
                             fps=args.fps,
                             max_frames=int(args.max_frames or MAX_FRAMES),
                             brief=bool(args.brief), roi=args.roi, compare_video_id=compare_id, **detail)
@@ -2023,6 +2036,7 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {row['aspect']}: {row['coverage']}  {len(row['hits'])} hit(s)")
             return 0
         if args.command == "search":
+            args.limit = min(args.limit, 30)
             ordered = args.followed_by is not None or args.max_gap_ms is not None
             if ordered and "" in (args.start, args.end, args.modalities):
                 raise Video2AgentError("E_ARGS", "顺序检索的时间或来源筛选不能为空。")
@@ -2142,8 +2156,10 @@ def main(argv: list[str] | None = None) -> int:
             remaining = 0
             if args.mode == "survey" and args.at is not None:
                 raise Video2AgentError("E_ARGS", "请分别请求扫描区间和指定时间点。")
+            preview = (args.sheet is None and (args.at is None or "," in args.at)
+                       and is_preview_id(cfg, args.video_id))
             if args.sheet is None:
-                args.sheet = local_sheet_default(args.video_id, args.at, start_ms, end_ms)
+                args.sheet = local_sheet_default(args.video_id, args.at, start_ms, end_ms, preview=preview)
             checks = None
             if args.checks is not None:
                 try:
@@ -2160,7 +2176,8 @@ def main(argv: list[str] | None = None) -> int:
             if (start_ms is not None or end_ms is not None) and int(args.count or 1) > 1:
                 max_frames = min(16 if args.sheet else 15, int(args.count))
             vid, local_path = resolve_frame_source(cfg, args.video_id)
-            if local_path and args.at is None and start_ms is None and end_ms is None and checks is None:
+            if ((local_path or preview or args.sheet) and args.at is None
+                    and start_ms is None and end_ms is None and checks is None):
                 at_ms = None
                 args.sheet = True
             data = frames(cfg, vid, at_ms=at_ms, count=args.count, width=args.width,

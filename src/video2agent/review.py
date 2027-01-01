@@ -88,8 +88,7 @@ def plan(checks: Any, duration_ms: int, *, db: Database | None = None,
         elif not conflict and not uncertain and not cue:
             row["action"] = "reuse"
         else:
-            last = max(0, duration_ms - 200)
-            row["at_ms"] = sorted({min(t, last) for t in times})
+            row["at_ms"] = sorted({t if t < duration_ms else max(0, duration_ms - 200) for t in times})
         rows.append(row)
 
     # Keep both sides together. A shared timestamp costs only one group of tiles.
@@ -104,6 +103,12 @@ def plan(checks: Any, duration_ms: int, *, db: Database | None = None,
     return rows, sorted(selected)
 
 
+def neighbors(centers: list[int], duration_ms: int, step: int) -> set[int]:
+    """Keep real centers and neighbors. Only pad a sample beyond the end."""
+    return {max(0, t + dt) if not duration_ms or t + dt < duration_ms else max(t, duration_ms - 200)
+            for t in centers for dt in (-step, 0, step)}
+
+
 def annotate(data: dict[str, Any], rows: list[dict[str, Any]], duration_ms: int) -> None:
     """Map each check to the images actually returned, including partial decodes."""
     tiles = data.get("sheet_tiles") or data.get("images") or []
@@ -112,11 +117,10 @@ def annotate(data: dict[str, Any], rows: list[dict[str, Any]], duration_ms: int)
     for i, tile in enumerate(data.get("sheet_tiles") or [], 1):
         tile["tile"] = i
     positions = {tile["t_ms"]: i for i, tile in enumerate(tiles, 1) if isinstance(tile, dict)}
-    last = max(0, duration_ms - 200)
     for row in rows:
         if row["action"] != "inspect":
             continue
-        wanted = {max(0, min(last, t + dt)) for t in row["at_ms"] for dt in (-1000, 0, 1000)}
+        wanted = neighbors(row["at_ms"], duration_ms, 1000)
         row["tiles"] = sorted(positions[t] for t in wanted if t in positions)
         if wanted - positions.keys():
             row["action"] = "partial" if row["tiles"] else "missing"

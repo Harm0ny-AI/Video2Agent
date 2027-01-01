@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .screen_changes import inspection, local_changes
 from .timing import MAX_FRAMES, MAX_MS, measure_window, track_patch
 from .util import Video2AgentError, no_window_kwargs
 
@@ -135,11 +136,16 @@ def review(ffmpeg: str, source: str, start: int, end: int, *, crop: str | None =
         raise Video2AgentError("E_DECODE", "No timestamped frames available. Try a wider window or a motion survey.")
     frames = np.frombuffer(proc.stdout, dtype=np.uint8).reshape(n, HEIGHT, WIDTH)
     pairs = []
+    first_frame = 0
     for i, pts in enumerate(stamps[:n]):
         t = round(start + int(pts) / 1000, 3)
         if start <= t < end:
             if pairs and t <= pairs[-1][0]:
                 raise Video2AgentError("E_DECODE", "Non-increasing frame times. Try a different window.")
+            if not pairs:
+                first_frame = i
+            elif i != first_frame + len(pairs):
+                raise Video2AgentError("E_DECODE", "Discontinuous frame order. Try a different window.")
             pairs.append((t, frames[i]))
     if not pairs:
         raise Video2AgentError("E_DECODE", "No frame starts in this window. Try a wider interval.")
@@ -166,6 +172,11 @@ def review(ffmpeg: str, source: str, start: int, end: int, *, crop: str | None =
     if path:
         targets.insert(0, path[-1][0])
     data["inspect_at"] = inspect_at(times, targets)
+    if center is None and "darkest_ms" not in data:
+        changes_ms = local_changes(times, frames[first_frame:first_frame + len(times)], targets)
+        if changes_ms:
+            data["local_changes_ms"] = changes_ms
+            data["inspect_at"] = inspection(times, targets, changes_ms)
     data["window_ms"] = [start, end]
     data["interpretation"] = ("Check missing evidence in one frames call (at=inspect_at, sheet=true). "
                               "Verify candidate identity visually. Cells are row,column from top left. "

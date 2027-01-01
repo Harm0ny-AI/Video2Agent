@@ -17,6 +17,7 @@ from .config import Config
 from .db import Database
 from .links import extract_ref
 from .text import (
+    _T2S,
     count_unit_matches,
     fts_match_query,
     leading_timecode,
@@ -339,16 +340,29 @@ def _ordered_pairs(db: Database, terms: list[str], scope: str, args: list[str], 
         if not expr:
             raise Video2AgentError("E_ARGS", "顺序检索需要两个可索引的关键词。")
         patterns.append(_phrase(term))
+        # Chinese bigrams cannot recall a lone character inside a longer
+        # cue. Only that side reads scoped text directly, including variants.
+        chars = ""
+        if re.fullmatch(r"[\u3400-\u9fff]", term):
+            chars = term + "".join(chr(k) for k, v in _T2S.items() if v == term)
         for ocr in (False, True):
             if not types.intersection(_OCR if ocr else _TRANSCRIPT):
                 continue
             fts, table, key = ("ocr_fts", "ocr_tracks", "track_id") if ocr else ("segment_fts", "segments", "segment_id")
             src = "'ocr_track'" if ocr else "s.source"
+            if chars:
+                rows = f"{table} s"
+                match = "s.text GLOB ?"
+                value = f"*[{chars}]*"
+            else:
+                rows = f"{fts} JOIN {table} s ON s.id={fts}.{key} AND s.video_id={fts}.video_id"
+                match = f"{fts} MATCH ?"
+                value = expr
             sql = (f"SELECT s.video_id AS vid,{int(ocr)} AS screen,{src} AS source,s.{edge} AS edge,{side} AS side,"
-                   f"s.id AS id,s.start_ms,s.end_ms,s.text,s.confidence FROM {fts} "
-                   f"JOIN {table} s ON s.id={fts}.{key} AND s.video_id={fts}.video_id JOIN videos v ON v.id=s.video_id "
-                   f"WHERE {fts} MATCH ? AND {scope} AND s.start_ms>=? AND s.end_ms>s.start_ms")
-            params.extend([expr, *args, max(0, start or 0)])
+                   f"s.id AS id,s.start_ms,s.end_ms,s.text,s.confidence FROM {rows} "
+                   f"JOIN videos v ON v.id=s.video_id "
+                   f"WHERE {match} AND {scope} AND s.start_ms>=? AND s.end_ms>s.start_ms")
+            params.extend([value, *args, max(0, start or 0)])
             if end is not None:
                 sql += " AND s.end_ms<=?"
                 params.append(end)
@@ -526,7 +540,7 @@ def search_sources(cfg: Config, queries: list[str], *, video_ids: list[str] | No
                         if not item.get("partial_match"):
                             item.update(partial_match=True, alias_match=True)
                             results.append(item)
-        if not ordered and (totals["ready"] > SEARCH_TARGET_LIMIT or clipped):
+        if totals["ready"] > SEARCH_TARGET_LIMIT or clipped:
             warnings.append(dict(code="SEARCH_TARGETS_CAPPED", message="候选数量有限，可指定视频或收藏夹缩小范围。"))
     if not totals["ready"]:
         warnings.append(dict(code="NO_READY_VIDEO", message="所选范围内没有可用视频。"))

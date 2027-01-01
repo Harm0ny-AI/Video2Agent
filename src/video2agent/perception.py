@@ -807,8 +807,20 @@ def _perceive_video(cfg: Any, video_id: str, *, start_ms: int | None, end_ms: in
         raise Video2AgentError("E_NOT_FOUND", f"Video not found: {video_id}",
                                "Run video2agent list.")
     status = str(video.get("status") or "")
-    if status != "ready":
+    preview = (status == "source_ready" and video.get("source_kind") == "local"
+               and video.get("source_path") and video.get("sha256")
+               and video.get("source_size") is not None and video.get("source_mtime_ns") is not None
+               and not video.get("media_released_at") and media_state(video) != "deferred")
+    if status != "ready" and not preview:
         raise not_ready_error(video_id, status, action="分析")
+    if preview:
+        from .pipeline import _require_media
+        from .sources import path_allowed
+
+        source_path = Path(video["source_path"])
+        if not source_path.is_absolute() or not path_allowed(source_path, cfg.get("allowed_roots")):
+            raise Video2AgentError("E_PATH_DENIED", "Video is outside the allowed directories.")
+        _require_media(video)
     duration = int(video.get("duration_ms") or 0)
     if events:
         check_window(start_ms or 0, end_ms if end_ms is not None else duration)
@@ -848,6 +860,8 @@ def _perceive_video(cfg: Any, video_id: str, *, start_ms: int | None, end_ms: in
     payload = _perceive_media(source, start_ms=start, end_ms=end, fps=fps,
                               max_frames=max_frames, brief=brief, home=cfg.home, roi=roi,
                               _include_comparison_metrics=include_comparison_metrics)
+    if preview:
+        _require_media(video)
     payload["video_id"] = video_id
     if auto:
         try:

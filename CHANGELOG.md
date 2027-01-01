@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.10.0 (2027-01-01)
+
+### Pinpoint what changed in a recording
+
+- Give your agent a screen recording of up to a minute. Video2Agent can suggest two views of the same interface to compare and zoom in on a small change, such as a button label or a number.
+- Check a brief change directly in a local recording, using its path or the video ID from the preview.
+- When a slide or a menu changes, Video2Agent gives nearby frames on both sides of the change higher priority. In an internal test on 16 held-out videos, it captured both sides of 38 of 111 transitions, up from 18. [See the test design and examples](https://github.com/Harm0ny-AI/Video2Agent/blob/v0.10.0/docs/screen-recording-study.md#frames).
+
+### Find two moments in order
+
+- Search for one phrase followed by another within a time limit, such as “price cut” followed by “in stock” within 30 seconds. Each match shows both quotes, their timestamps and the gap. The two passages come from the same video and text source.
+- Your agent can see when a search reaches the 200-video limit and narrow the selection.
+
+### DeepSeek Harness and settings
+
+- On Windows, DeepSeek Harness retries saving batch progress once if the file is briefly busy.
+- Settings now link directly to the SiliconFlow China and Global sites.
+
+Thanks to [@Binfufu](https://github.com/Binfufu) for contributing [ordered search and its tests](https://github.com/Harm0ny-AI/Video2Agent/pull/8) and [the Windows progress-saving fix](https://github.com/Harm0ny-AI/Video2Agent/pull/7).
+
 ## 0.9.0 (2026-12-27)
 
 ### Find the right passage across videos

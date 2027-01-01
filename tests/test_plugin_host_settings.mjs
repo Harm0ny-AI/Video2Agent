@@ -239,7 +239,10 @@ assert.ok(__test.commandArgs(localRange).includes('--sheet'))
 assert.ok(__test.commandArgs({ ...localRange, sheet: false }).includes('--no-sheet'))
 assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: localFrameSource }),
   ['frames', localFrameSource, '--count', '10', '--sheet', '--json'])
-assert.equal(__test.commandArgs({ command: 'frames', video_id: 'vid_1' }), null)
+assert.deepEqual(__test.commandArgs({ command: 'frames', video_id: 'vid_1' }),
+  ['frames', 'vid_1', '--count', '10', '--sheet', '--json'])
+assert.equal(__test.commandArgs({ command: 'frames', video_id: 'relative.mp4' }), null)
+assert.ok(__test.commandArgs({ ...eventArgs, sheet: false }).includes('--no-sheet'))
 assert.equal(__test.commandArgs({ command: 'frames', video_id: '//server/file.mp4' }), null)
 const reviewArgs = { command: 'frames', video_id: 'vid_1', checks: [{ at: '0:10,0:20', answers: ['红', '蓝'] }] }
 assert.deepEqual(__test.commandArgs(reviewArgs), ['frames', 'vid_1', '--checks', JSON.stringify(reviewArgs.checks), '--json'])
@@ -539,6 +542,10 @@ const toolProperties = registeredTool.parameters.properties
 }
 assert.equal(toolProperties.roi.type, 'string')
 assert.equal(toolProperties.events.type, 'boolean')
+assert.match(toolProperties.events.description, /events\.inspect_at/)
+assert.deepEqual(__test.commandArgs({
+  command: 'perceive', video_id: '/tmp/event clip.mp4', start: 0, end: 2, events: true,
+}), ['perceive', '/tmp/event clip.mp4', '--start', '0', '--end', '2', '--events', '--json'])
 assert.equal(toolProperties.track.type, 'string')
 assert.equal(toolProperties.compare_video_id.type, 'string')
 assert.equal(toolProperties.community.type, 'boolean')
@@ -2069,6 +2076,11 @@ assert.equal(commandArgs({ command: 'find', query: 'q', scope: 'library' })[0], 
   const ordered = { ...library, followed_by: '岗位', max_gap_ms: 0 }
   const suffix = ['--compact', '--followed-by', '岗位', '--max-gap-ms', '0']
   assert.deepEqual(commandArgs(ordered), [...base, ...suffix])
+  for (const request of [library, ordered]) {
+    for (const limit of [21, 30, 31]) {
+      assert.equal(flagValue(commandArgs({ ...request, limit }), '--limit'), String(Math.min(30, limit)))
+    }
+  }
   assert.deepEqual(commandArgs({ ...ordered, video_ids: ['a'], per_video: 1 }),
     [...base, '--per-video', '1', '--video-ids', 'a', ...suffix])
   assert.deepEqual(commandArgs({ ...ordered, command: 'read', scope: 'transcript', video_id: 'a' }),

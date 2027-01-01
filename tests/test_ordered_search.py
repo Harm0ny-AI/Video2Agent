@@ -38,6 +38,39 @@ class OrderedSearchTests(unittest.TestCase):
     def search(self, first="降价", second="库存", gap=30000, **kwargs):
         return search_sources(self.cfg, [first], followed_by=second, max_gap_ms=gap, **kwargs)
 
+    def test_embedded_single_han_on_either_side(self):
+        self.insert("ok", [(0, 10, "现在买便宜"), (10, 20, "确认收货")])
+        self.insert("tag", [(0, 10, "[买]便宜"), (10, 20, "确认收货")])
+        self.insert("wrong", [(0, 10, "现在买便宜"), (10, 20, "确认收货", "asr")])
+        self.insert("pending", [(0, 10, "现在买便宜"), (10, 20, "确认收货")], status="source_ready")
+        for first, second in [("买", "确认收货"), ("现在买", "收"), ("买", "货")]:
+            with self.subTest(first=first, second=second):
+                self.assertEqual([r["video_id"] for r in self.search(first, second, 0)["results"]], ["ok"])
+        self.db.insert_ocr_tracks("ok", [dict(start_ms=i, end_ms=i+1, text=t, tokens=tokens_for_search(t))
+                                         for i, t in enumerate(["點擊按鈕", "已经完成"])])
+        self.assertEqual(self.search("钮", "完", 0, modalities=["ocr"])["total_pairs"], 1)
+
+    def test_thirty_results_across_entry_points(self):
+        for i in range(31):
+            self.insert(f"vid_{i}", [(0, 10, "现在买便宜"), (10, 20, "确认收货")])
+        server = McpServer(home=str(self.cfg.home))
+        for limit in (30, 31):
+            with self.subTest(limit=limit):
+                res = server._tool_search(dict(query="买", followed_by="收", max_gap_ms=0, limit=limit))
+                page = json.loads(res["content"][0]["text"])
+                self.assertEqual(len(page["results"]), 30)
+                self.assertTrue(page["truncated"])
+                with redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(main(["search", "买", "--followed-by", "收", "--max-gap-ms", "0",
+                                           "--limit", str(limit), "--home", str(self.cfg.home), "--compact", "--json"]), 0)
+                self.assertEqual(json.loads(buf.getvalue()), page)
+                ordinary = server._tool_search(dict(query="确认收货", limit=limit))
+                self.assertEqual(len(json.loads(ordinary["content"][0]["text"])["results"]), 30)
+                with redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(main(["search", "确认收货", "--limit", str(limit),
+                                           "--home", str(self.cfg.home), "--json"]), 0)
+                self.assertEqual(len(json.loads(buf.getvalue())["results"]), 30)
+
     def test_ordinary_variants_are_not_a_sequence(self):
         self.insert("ordered", [(1000, 5500, "本月降价"), (35500, 36000, "库存充足")])
         self.insert("reverse", [(1000, 2000, "库存"), (2200, 3000, "降价")])
@@ -122,6 +155,19 @@ class OrderedSearchTests(unittest.TestCase):
         self.assertTrue(self.search(video_ids=["short"], per_video=2)["truncated"])
         self.assertFalse(self.search(video_ids=["short"], per_video=3)["truncated"])
         self.assertTrue(self.search(limit=1, per_video=5)["truncated"])
+
+    def test_target_cap_is_reported_only_for_ready_videos_in_scope(self):
+        self.insert("pending", [(0, 10, "降价"), (10, 20, "库存")], status="analyzing")
+        self.insert("exact", [(0, 10, "降价"), (10, 20, "库存")])
+        with patch("video2agent.pipeline.SEARCH_TARGET_LIMIT", 1):
+            self.assertNotIn("SEARCH_TARGETS_CAPPED", {x["code"] for x in self.search().get("warnings", [])})
+            self.insert("extra", [(20, 30, "降价"), (30, 35, "库存")])
+            for result in (self.search(gap=0), search_sources(self.cfg, ["库存"])):
+                self.assertEqual(result["coverage"]["ready"], 2)
+                self.assertNotIn("pending", {x["video_id"] for x in result["results"]})
+                self.assertIn("SEARCH_TARGETS_CAPPED", {x["code"] for x in result.get("warnings", [])})
+            self.assertNotIn("SEARCH_TARGETS_CAPPED", {x["code"] for x in
+                             self.search(video_ids=["exact"]).get("warnings", [])})
 
     def test_only_whole_phrases_no_alias_partial_or_number_fragments(self):
         for i, text in enumerate(["copper sulfate", "oxide copper", "copper oxides", "copper iron oxide"]):

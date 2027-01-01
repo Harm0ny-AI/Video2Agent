@@ -40,7 +40,7 @@ For a local video, pass the absolute path as `video_frames.video_id`. Add `at` f
 - For brief events at unknown times, try `video_frames(video_id, sampling_mode="survey", start="0", end="300")` on a relevant interval up to six minutes. Sampling can miss events. Check fine details on original frames.
 - For order or counts, compare events on one timeline. Inspect gaps and scene endings. Distinguish replays and phases of the same event from new occurrences.
 - For conflicts, use `video_frames` with `video_id` and `checks:[{id:"sign",at:"02:15,03:40",answers:["A","B"]}]`. Omit answers for one doubt. Set `uncertain:true` for uncertain matches. Replace unknown times with a subtitle or screen text `cue`. Compare tiles and state remaining uncertainty.
-- For fast changes or sound onsets use `video_perceive` with `events=true` over at most 8 seconds. Track a visible patch with `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Check frames around `peaks_ms` (append `ms`), optionally using `moments[].crop`. Onsets alone cannot identify a sound. Check coverage before inferring absence.
+- For fast changes or sound onsets use `video_perceive` directly on a local path or ID with `events=true` over at most 8 seconds. Review `events.inspect_at` with `video_frames` on one sheet. Compare the same `crop` across times. Use one original frame to read small text. Track a visible patch with `track="0.5,0.5"` for the center of the first frame or ROI. Stop at ambiguous or lost matches. Onsets alone cannot identify a sound. Check coverage before inferring absence.
 
 ## First answers
 

@@ -44,7 +44,7 @@ from .util import Video2AgentError, run
 
 PROVIDER = "siliconflow"
 BASE_URL = "https://api.siliconflow.cn/v1"
-INVITE_URL = "https://cloud.siliconflow.cn/i/gFnkeTR4"
+SITE_URL = "https://cloud.siliconflow.cn"
 INTERNATIONAL_URL = "https://www.siliconflow.com"
 DEFAULT_ASR = "FunAudioLLM/SenseVoiceSmall"
 _LEGACY_DEFAULT_ASR = frozenset({"XingChenAGI/XingChenASR-V3.2-Ultra"})
@@ -58,14 +58,14 @@ PROVIDER_PRESETS = [
         "id": "siliconflow",
         "label": "SiliconFlow",
         "base_url": BASE_URL,
-        "invite_url": INVITE_URL,
+        "site_url": SITE_URL,
         "international_url": INTERNATIONAL_URL,
     },
     {
         "id": "custom",
         "label": "自定义（OpenAI 兼容）",
         "base_url": "",
-        "invite_url": None,
+        "site_url": None,
         "international_url": None,
     },
 ]
@@ -555,7 +555,9 @@ def status(cfg: Config) -> dict[str, Any]:
             else (_secret_backend() if key else None)
         ),
         "last4": _key_last4(key) if key else "",
-        "invite_url": INVITE_URL,
+        "site_url": SITE_URL,
+        # Older DSH clients fall back to a bundled referral link if this is absent.
+        "invite_url": SITE_URL,
         "international_url": INTERNATIONAL_URL,
         "models": MODEL_OPTIONS,
         "presets": PROVIDER_PRESETS,

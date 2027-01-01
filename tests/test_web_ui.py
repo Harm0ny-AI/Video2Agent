@@ -205,10 +205,30 @@ class UiSettingsTests(unittest.TestCase):
         self.assertLess(html.index('id="models"'), html.index('id="cloud"'))
         self.assertEqual(html.count('t("cloudTitle")'), 1)
         self.assertIn("云端服务（可选）", html)
-        self.assertIn("可查看服务商提供的免费额度", html)
+        self.assertIn("硅基流动国内站", html)
+        self.assertIn("硅基流动国际站", html)
+        self.assertIn("https://cloud.siliconflow.cn", html)
+        self.assertNotIn("cloud.invite_url", html)
+        self.assertNotIn("cloud.siliconflow.cn/i/", html)
+        self.assertNotIn("Invite Sign-up", html)
+        self.assertNotIn("邀请注册", html)
+        self.assertNotIn("免费额度", html)
         self.assertIn("repeat(4, minmax(0, 1fr))", html)
         self.assertIn("repeat(2, minmax(0, 1fr))", html)
         self.assertNotIn("RapidOCR", html)
+
+    def test_cloud_sites_also_give_older_clients_the_direct_url(self) -> None:
+        from video2agent import cloud
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cloud, "load_key", return_value=None):
+            status = cloud.status(load_config(Path(tmp)))
+        self.assertEqual(status["site_url"], "https://cloud.siliconflow.cn")
+        self.assertEqual(status["invite_url"], status["site_url"])
+        self.assertEqual(status["international_url"], "https://www.siliconflow.com")
+        presets = {p["id"]: p for p in status["presets"]}
+        self.assertEqual(presets["siliconflow"]["site_url"], status["site_url"])
+        self.assertIsNone(presets["custom"]["site_url"])
+        self.assertNotIn("cloud.siliconflow.cn/i/", json.dumps(status))
 
     def test_patch_clamps_and_preserves_unknown_dsh_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,7 +377,9 @@ class WebUiServerTests(unittest.TestCase):
             r_page = requests.get(handle.url, timeout=5)
             self.assertEqual(r_page.status_code, 200)
             self.assertIn("Video2Agent", r_page.text)
-            self.assertIn("可查看服务商提供的免费额度", r_page.text)
+            self.assertIn("SiliconFlow China", r_page.text)
+            self.assertIn("SiliconFlow Global", r_page.text)
+            self.assertNotIn("free allowance", r_page.text)
             self.assertLess(r_page.text.index('id="sel-search-platform"'),
                             r_page.text.index('id="sel-hardsub-priority"'))
             for label in ("Uncaptioned video priority", "无字幕视频优先方式",
